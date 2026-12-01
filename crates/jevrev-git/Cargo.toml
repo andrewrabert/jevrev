@@ -1,0 +1,18 @@
+[package]
+name = "jevrev-git"
+version.workspace = true
+edition.workspace = true
+description = "Git repositories, revisions, and diffs, read from in-memory packs of their commits"
+publish = false
+
+[dependencies]
+gix.workspace = true
+gix-pack.workspace = true
+nutype.workspace = true
+regex.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,11 +1,13 @@
-[package]
-name = "jevrev"
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+default-members = ["crates/jevrev"]
+
+[workspace.package]
 version = "0.1.0-dev"
 edition = "2024"
-description = "Run jev over a directory or a GitHub pull request, judge its findings, and print the review or post it on the pull request"
-publish = false
 
-[dependencies]
+[workspace.dependencies]
 anstream = { version = "1", default-features = false, features = ["auto"] }
 anstyle = "1"
 anyhow = "1"
@@ -14,6 +16,7 @@ dotenvy = "0.15"
 futures = { version = "0.3", default-features = false, features = ["std"] }
 gix = { version = "0.90", default-features = false, features = ["blob-diff", "blocking-http-transport-reqwest", "dirwalk", "revision", "sha1"] }
 gix-pack = { version = "0.77", default-features = false, features = ["generate"] }
+http = "1"
 ignore = "0.4"
 indexmap = { version = "2", features = ["serde"] }
 minijinja = { version = "3", features = ["serde"] }
@@ -27,10 +30,11 @@ reqwest-middleware = { version = "0.5", default-features = false }
 reqwest-retry = { version = "0.9", default-features = false }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["preserve_order"] }
 serde-saphyr = { version = "2", default-features = false, features = ["deserialize", "serialize"] }
+serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.11"
 strum = { version = "0.28", features = ["derive"] }
+tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "net", "process", "rt", "sync", "time"] }
 tracing = "0.1"
@@ -41,11 +45,4 @@ tree-sitter-python = "0.25"
 tree-sitter-rust = "0.24"
 url = { version = "2", features = ["serde"] }
 validator = { version = "0.21", features = ["derive"] }
-
-[dev-dependencies]
-http = "1"
-tempfile = "3"
-tokio = { version = "1", features = ["macros", "rt"] }
-
-[build-dependencies]
 vergen-gix = { version = "10", features = ["emit_and_set"] }
