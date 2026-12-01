@@ -14,7 +14,7 @@ anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
 dotenvy = "0.15"
 futures = { version = "0.3", default-features = false, features = ["std"] }
-gix = { version = "0.90", default-features = false, features = ["blob-diff", "blocking-http-transport-reqwest", "dirwalk", "revision", "sha1"] }
+gix = { version = "0.91", default-features = false, features = ["blob-diff", "blocking-http-transport-reqwest", "dirwalk", "revision", "sha1"] }
 gix-pack = { version = "0.77", default-features = false, features = ["generate"] }
 http = "1"
 ignore = "0.4"
