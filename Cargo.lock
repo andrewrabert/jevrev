@@ -2372,11 +2372,11 @@ dependencies = [
  "clap",
  "dotenvy",
  "futures",
- "gix",
- "gix-pack",
  "http",
  "ignore",
  "indexmap",
+ "jevrev-git",
+ "jevrev-github",
  "minijinja",
  "nutype",
  "octocrab",
@@ -2404,6 +2404,32 @@ dependencies = [
  "url",
  "validator",
  "vergen-gix",
+]
+
+[[package]]
+name = "jevrev-git"
+version = "0.1.0-dev"
+dependencies = [
+ "gix",
+ "gix-pack",
+ "nutype",
+ "regex",
+ "serde",
+ "tempfile",
+ "thiserror",
+ "tracing",
+]
+
+[[package]]
+name = "jevrev-github"
+version = "0.1.0-dev"
+dependencies = [
+ "nutype",
+ "octocrab",
+ "regex",
+ "serde",
+ "tracing",
+ "url",
 ]
 
 [[package]]

@@ -1,0 +1,96 @@
+use crate::id::GitObjectId;
+
+#[nutype::nutype(
+    validate(regex = r"^[^\s\x00-\x1f\x7f-][^\s\x00-\x1f\x7f]*$"),
+    derive(Debug, Clone, PartialEq, Eq, Display, Deref)
+)]
+pub struct GitRevision(String);
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{text:?} is not a revision")]
+pub struct InvalidRevision {
+    pub text: String,
+}
+
+impl GitRevision {
+    pub fn parse(text: &str) -> Result<GitRevision, InvalidRevision> {
+        GitRevision::try_new(text.to_string()).map_err(|_| InvalidRevision {
+            text: text.to_string(),
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct GitRev {
+    pub commit: GitObjectId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct GitDiff {
+    pub base: GitObjectId,
+    pub head: GitObjectId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct GitDiffToDisk {
+    pub base: GitObjectId,
+    pub tree: GitObjectId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolvedDiff {
+    Commits(GitDiff),
+    ToDisk { base: GitObjectId },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiffBase {
+    Base,
+    MergeBase,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffRange {
+    pub base: GitRevision,
+    pub head: GitRevision,
+    pub from: DiffBase,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GitDiffSpec {
+    ToDisk { base: GitRevision },
+    Range(DiffRange),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{text:?} is not a diff")]
+pub struct InvalidDiffSpec {
+    pub text: String,
+}
+
+impl GitDiffSpec {
+    pub fn parse(diff: &str) -> Result<GitDiffSpec, InvalidDiffSpec> {
+        let not_a_diff = || InvalidDiffSpec {
+            text: diff.to_string(),
+        };
+        let revision = |side: &str| {
+            GitRevision::parse(if side.is_empty() { "HEAD" } else { side })
+                .map_err(|_| not_a_diff())
+        };
+        for (separator, from) in [("...", DiffBase::MergeBase), ("..", DiffBase::Base)] {
+            if let Some((base, head)) = diff.split_once(separator) {
+                if head.contains(separator) || (base.is_empty() && head.is_empty()) {
+                    return Err(not_a_diff());
+                }
+                return Ok(GitDiffSpec::Range(DiffRange {
+                    base: revision(base)?,
+                    head: revision(head)?,
+                    from,
+                }));
+            }
+        }
+        Ok(GitDiffSpec::ToDisk {
+            base: GitRevision::parse(diff).map_err(|_| not_a_diff())?,
+        })
+    }
+}

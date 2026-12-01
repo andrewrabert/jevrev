@@ -1,0 +1,50 @@
+[package]
+name = "jevrev"
+version.workspace = true
+edition.workspace = true
+description = "Run jev over a directory or a GitHub pull request, judge its findings, and print the review or post it on the pull request"
+publish = false
+
+[build-dependencies]
+vergen-gix.workspace = true
+
+[dependencies]
+anstream.workspace = true
+anstyle.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+dotenvy.workspace = true
+futures.workspace = true
+jevrev-git = { path = "../jevrev-git" }
+jevrev-github = { path = "../jevrev-github" }
+ignore.workspace = true
+indexmap.workspace = true
+minijinja.workspace = true
+nutype.workspace = true
+octocrab.workspace = true
+postcard.workspace = true
+redb.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+reqwest-middleware.workspace = true
+reqwest-retry.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde-saphyr.workspace = true
+sha2.workspace = true
+strum.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tree-sitter.workspace = true
+tree-sitter-bash.workspace = true
+tree-sitter-python.workspace = true
+tree-sitter-rust.workspace = true
+url.workspace = true
+validator.workspace = true
+
+[dev-dependencies]
+http.workspace = true
+tempfile.workspace = true
