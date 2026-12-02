@@ -13,8 +13,6 @@ pub enum Error {
     NotARepository(PathBuf),
     #[error("{} is in a bare repository", .0.display())]
     Bare(PathBuf),
-    #[error("{} is not in the subpath of {}", path.display(), top.display())]
-    Outside { path: PathBuf, top: PathBuf },
     #[error("{}", path.display())]
     Io {
         path: PathBuf,
@@ -41,12 +39,6 @@ pub enum Error {
         id: GitObjectId,
         #[source]
         source: Cause,
-    },
-    #[error("{path} is a {kind} in {id}, not a directory")]
-    NotADirectory {
-        path: String,
-        kind: String,
-        id: GitObjectId,
     },
     #[error("no such file in {commit}")]
     NoSuchFile { commit: GitObjectId },

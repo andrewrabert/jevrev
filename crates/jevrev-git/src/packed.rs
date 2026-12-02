@@ -1,5 +1,4 @@
 use std::collections::HashSet;
-use std::path::PathBuf;
 
 use crate::diff::{Diff, changed_file};
 use crate::error::Error;
@@ -10,18 +9,12 @@ use crate::path::RepoPath;
 #[derive(Debug)]
 pub struct PackedCommits {
     objects: Objects,
-    subfolder: Option<PathBuf>,
 }
 
 impl PackedCommits {
     pub fn new(pack: Pack) -> Result<PackedCommits, Error> {
-        PackedCommits::under(pack, None)
-    }
-
-    pub(crate) fn under(pack: Pack, subfolder: Option<PathBuf>) -> Result<PackedCommits, Error> {
         Ok(PackedCommits {
             objects: Objects::new(pack)?,
-            subfolder,
         })
     }
 
@@ -29,8 +22,9 @@ impl PackedCommits {
         self.objects.pack()
     }
 
-    fn root(&self, id: &GitObjectId) -> Result<Option<gix::hash::ObjectId>, Error> {
-        use gix::objs::{Find as _, FindExt as _};
+    /// The tree of commit `id`, or `id` itself when it is a tree.
+    fn root(&self, id: &GitObjectId) -> Result<gix::hash::ObjectId, Error> {
+        use gix::objs::Find as _;
         let oid = id.to_gix();
         let mut buffer = Vec::new();
         let data = self
@@ -38,51 +32,26 @@ impl PackedCommits {
             .try_find(&oid, &mut buffer)
             .map_err(Error::git)?
             .ok_or_else(|| Error::NotInPack { id: id.clone() })?;
-        let top = match data.kind {
+        match data.kind {
             gix::objs::Kind::Commit => {
                 gix::objs::CommitRefIter::from_bytes(data.data, data.object_hash)
                     .tree_id()
                     .map_err(|source| Error::Commit {
                         id: id.clone(),
                         source: source.into(),
-                    })?
+                    })
             }
-            gix::objs::Kind::Tree => oid,
-            kind => {
-                return Err(Error::NotCommitOrTree {
-                    id: id.clone(),
-                    kind: kind.to_string(),
-                });
-            }
-        };
-        let Some(subfolder) = &self.subfolder else {
-            return Ok(Some(top));
-        };
-        let mut lookup = Vec::new();
-        let Some(entry) = self
-            .objects
-            .find_tree_iter(&top, &mut buffer)
-            .map_err(Error::git)?
-            .lookup_entry_by_path(&self.objects, &mut lookup, subfolder)
-            .map_err(Error::git)?
-        else {
-            return Ok(None);
-        };
-        if !entry.mode.is_tree() {
-            return Err(Error::NotADirectory {
-                path: subfolder.display().to_string(),
-                kind: entry.mode.as_str().to_string(),
+            gix::objs::Kind::Tree => Ok(oid),
+            kind => Err(Error::NotCommitOrTree {
                 id: id.clone(),
-            });
+                kind: kind.to_string(),
+            }),
         }
-        Ok(Some(entry.oid))
     }
 
     pub fn files(&self, commit: &GitObjectId) -> Result<Vec<RepoPath>, Error> {
         use gix::objs::FindExt as _;
-        let Some(root) = self.root(commit)? else {
-            return Ok(Vec::new());
-        };
+        let root = self.root(commit)?;
         let mut buffer = Vec::new();
         let tree = self
             .objects
@@ -118,7 +87,7 @@ impl PackedCommits {
         let missing = || Error::NoSuchFile {
             commit: commit.clone(),
         };
-        let root = self.root(commit)?.ok_or_else(missing)?;
+        let root = self.root(commit)?;
         let mut buffer = Vec::new();
         let mut lookup = Vec::new();
         let entry = self

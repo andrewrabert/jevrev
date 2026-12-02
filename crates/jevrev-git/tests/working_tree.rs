@@ -71,11 +71,11 @@ fn uncommitted_files_follow_only_git_rules() {
     );
     assert_eq!(names(&tree.untracked), ["new.py", "sub/inner.py"]);
 
-    let tree = GitRepo::open(&root.join("sub"))
+    let from_sub = GitRepo::open(&root.join("sub"))
         .unwrap()
         .working_tree()
         .unwrap();
 
-    assert!(tree.tracked.is_empty());
-    assert_eq!(names(&tree.untracked), ["inner.py"]);
+    assert_eq!(names(&from_sub.tracked), names(&tree.tracked));
+    assert_eq!(names(&from_sub.untracked), names(&tree.untracked));
 }

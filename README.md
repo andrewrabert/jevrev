@@ -65,14 +65,16 @@ The review file records the source and the commit ids the scan resolved. `submit
 | To review | Run |
 |---|---|
 | A file, or a directory's files, on disk | `scan PATH` |
-| A git directory's files at a revision | `scan-git DIR --rev REV` |
-| The changes from REV to the files on disk, as `git diff REV` shows them | `scan-git DIR --diff REV` |
-| The changes from A to B | `scan-git DIR --diff A..B` |
-| The changes from merge-base(A, B) to B, as a pull request from B into A shows them | `scan-git DIR --diff A...B` |
+| A git repository's files at a revision | `scan-git --rev REV` |
+| The changes from REV to the files on disk, as `git diff REV` shows them | `scan-git --diff REV` |
+| The changes from A to B | `scan-git --diff A..B` |
+| The changes from merge-base(A, B) to B, as a pull request from B into A shows them | `scan-git --diff A...B` |
 | A GitHub repo at the head of its default branch | `scan-github ORG/NAME` |
 | A GitHub repo at a revision | `scan-github ORG/NAME --rev REV` |
 | A GitHub repo's changes from A, or from merge-base(A, B), to B | `scan-github ORG/NAME --diff A..B` or `A...B` |
 | A GitHub pull request's changes | `scan-github ORG/NAME --pr N` |
+
+`scan-git` finds the git repository from the current directory, walking up through its parents as git does; `--repository DIR` finds it from DIR instead. Either way it scans the whole repository, and findings are relative to its top. To scan part of it, use `--include` and `--exclude`, such as `-i /crates/foo/`.
 
 A rule set's `when` selects the files it reviews. Each selected file is reviewed whole. A diff scan also reviews each changed hunk, and all of a changed file's hunks together. Each of the file's languages also yields its ranges, such as each function: every range, or in a diff scan only the ranges the diff touches. A file that a language cannot parse gets no ranges in it. Every rule set that selects a file is asked about all of its states; `when` only selects files.
 
