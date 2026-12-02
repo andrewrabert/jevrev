@@ -80,6 +80,8 @@ A rule set's `when` selects the files it reviews. Each selected file is reviewed
 
 No scan writes to the code it reads. `scan-git` and `scan-github` read the code they scan as git objects held in memory, neither checking anything out nor running `git`. `scan-git` packs the commits it scans from the git repository; with `--diff REV`, it also packs a snapshot of the files on disk, whose blobs and trees exist only in memory. `scan-github` fetches the commits it scans. Given a review file (`-r FILE`), either scan stores the pack in it.
 
+`--checkout OUT` on `scan-git` or `scan-github` also writes the tree the scan reviews into OUT, before jev is asked anything: every file, symlink and directory of REV, of B, of the pull request's head, or of the snapshot of the files on disk, regardless of `--include`, `--exclude` and `when`. OUT is not a git repository. It must be an empty directory or not exist yet.
+
 `scan-git --diff REV` takes the files on disk as git does: every tracked file, and the untracked files that the repository's `.gitignore` files, `.git/info/exclude` and the `core.excludesFile` of your git configuration leave in. Every other `scan-git` scan, and every `scan-github` scan, reads committed files only, so no ignore rules apply to it.
 
 ## Reference

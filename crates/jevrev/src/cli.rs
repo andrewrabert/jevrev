@@ -151,6 +151,9 @@ enum Command {
         /// Scan a diff, in git diff's syntax: REV, the changes from REV to the files on disk; A..B, from A to B; A...B, from merge-base(A, B) to B; an empty side of A..B or A...B is HEAD
         #[arg(long, value_name = "DIFF", value_parser = GitDiffSpec::parse)]
         diff: Option<GitDiffSpec>,
+        /// Also write the tree the scan reviews into OUT, a directory that must be empty or not exist yet, which is created: every file, symlink and directory, as a checkout but not a git repository; written before jev is asked anything
+        #[arg(long, value_name = "OUT")]
+        checkout: Option<PathBuf>,
         #[command(flatten)]
         scan: ScanArgs,
     },
@@ -174,6 +177,9 @@ enum Command {
         /// Scan pull request N's changes; conflicts with --rev and --diff
         #[arg(long, value_name = "N", value_parser = parse_positive)]
         pr: Option<NonZeroU64>,
+        /// Also write the tree the scan reviews into OUT, a directory that must be empty or not exist yet, which is created: every file, symlink and directory, as a checkout but not a git repository; written before jev is asked anything
+        #[arg(long, value_name = "OUT")]
+        checkout: Option<PathBuf>,
         #[command(flatten)]
         scan: ScanArgs,
     },
@@ -637,12 +643,43 @@ async fn cmd_scan(scan: Scan<'_>, path: &Path, no_ignore: bool) -> Result<u8, Er
     .await
 }
 
+/// Makes `out` an empty directory for --checkout: creates it when it does not exist.
+fn checkout_dir(out: &Path) -> Result<(), Error> {
+    match std::fs::read_dir(out) {
+        Ok(mut entries) => {
+            if entries.next().is_some() {
+                bail!("--checkout: {} is not empty", shown(out));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(out).with_context(|| format!("--checkout: {}", shown(out)))?;
+        }
+        Err(e) => return Err(e).with_context(|| format!("--checkout: {}", shown(out))),
+    }
+    Ok(())
+}
+
+/// Writes the tree `files` reads into `out`, given --checkout.
+fn write_checkout(files: &GitFiles, out: Option<&Path>) -> Result<(), Error> {
+    if let Some(out) = out {
+        files
+            .commits
+            .checkout(&files.id, out)
+            .with_context(|| format!("--checkout: {}", shown(out)))?;
+    }
+    Ok(())
+}
+
 async fn cmd_scan_git(
     scan: Scan<'_>,
     repository: Option<&Path>,
     rev: Option<&GitRevision>,
     diff: Option<&GitDiffSpec>,
+    checkout: Option<&Path>,
 ) -> Result<u8, Error> {
+    if let Some(out) = checkout {
+        checkout_dir(out)?;
+    }
     let start = match repository {
         Some(dir) => {
             if !dir.is_dir() {
@@ -697,6 +734,7 @@ async fn cmd_scan_git(
         commits: Arc::new(commits),
         id,
     };
+    write_checkout(&files, checkout)?;
     let pack = files.commits.pack().clone();
     scan_and_save(
         scan,
@@ -772,6 +810,7 @@ async fn fetched_diff(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn cmd_scan_github(
     scan: Scan<'_>,
     repo: &GithubRepo,
@@ -780,6 +819,7 @@ async fn cmd_scan_github(
     rev: Option<&GitRevision>,
     diff: Option<&GitDiffSpec>,
     pr: Option<NonZeroU64>,
+    checkout: Option<&Path>,
 ) -> Result<u8, Error> {
     let diff = match diff {
         Some(GitDiffSpec::Range(range)) => Some(range),
@@ -788,6 +828,9 @@ async fn cmd_scan_github(
         }
         None => None,
     };
+    if let Some(out) = checkout {
+        checkout_dir(out)?;
+    }
     let selection = github_selection(pr, rev, diff, github, repo).await?;
     let (files, changes) = match &selection {
         GithubSelection::Rev(rev) => {
@@ -807,6 +850,7 @@ async fn cmd_scan_github(
             fetched_diff(repo, token, fetch::object_id(base), fetch::object_id(head)).await?
         }
     };
+    write_checkout(&files, checkout)?;
     let pack = files.commits.pack().clone();
     let name = format!("{}/{}", repo.host(), repo.name());
     scan_and_save(
@@ -924,10 +968,18 @@ async fn run(cli: Cli) -> Result<u8, Error> {
             repository,
             rev,
             diff,
+            checkout,
             scan,
         } => {
             let scan = scan.resolve(file, &environment)?;
-            cmd_scan_git(scan, repository.as_deref(), rev.as_ref(), diff.as_ref()).await
+            cmd_scan_git(
+                scan,
+                repository.as_deref(),
+                rev.as_ref(),
+                diff.as_ref(),
+                checkout.as_deref(),
+            )
+            .await
         }
         Command::ScanGithub {
             github,
@@ -936,6 +988,7 @@ async fn run(cli: Cli) -> Result<u8, Error> {
             rev,
             diff,
             pr,
+            checkout,
             scan,
         } => {
             let scan = scan.resolve(file, &environment)?;
@@ -953,6 +1006,7 @@ async fn run(cli: Cli) -> Result<u8, Error> {
                 rev.as_ref(),
                 diff.as_ref(),
                 pr,
+                checkout.as_deref(),
             )
             .await
         }
