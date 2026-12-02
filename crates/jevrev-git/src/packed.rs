@@ -6,7 +6,7 @@ use std::path::Path;
 use crate::diff::{Diff, changed_file};
 use crate::error::Error;
 use crate::id::GitObjectId;
-use crate::memgit::{Objects, Pack};
+use crate::memgit::{OBJECT_HASH, Objects, Pack};
 use crate::path::RepoPath;
 
 #[derive(Debug)]
@@ -129,7 +129,12 @@ impl PackedCommits {
         Ok(())
     }
 
-    pub fn read_file(&self, commit: &GitObjectId, path: &RepoPath) -> Result<Vec<u8>, Error> {
+    /// The entry of file `path` in the tree of `commit`.
+    fn file_entry(
+        &self,
+        commit: &GitObjectId,
+        path: &RepoPath,
+    ) -> Result<gix::objs::tree::Entry, Error> {
         use gix::objs::FindExt as _;
         let missing = || Error::NoSuchFile {
             commit: commit.clone(),
@@ -150,9 +155,16 @@ impl PackedCommits {
                 commit: commit.clone(),
             });
         }
+        Ok(entry)
+    }
+
+    pub fn read_file(&self, commit: &GitObjectId, path: &RepoPath) -> Result<Vec<u8>, Error> {
+        use gix::objs::FindExt as _;
+        let entry = self.file_entry(commit, path)?;
+        let mut buffer = Vec::new();
         Ok(self
             .objects
-            .find_blob(&entry.oid, &mut lookup)
+            .find_blob(&entry.oid, &mut buffer)
             .map_err(Error::git)?
             .data
             .to_vec())
@@ -165,41 +177,97 @@ impl PackedCommits {
         context: u32,
         inter_hunk_context: u32,
     ) -> Result<Diff, Error> {
+        use gix::diff::blob::{Pipeline, ResourceKind, pipeline};
+        let mut diffable = Pipeline::new(
+            pipeline::WorktreeRoots::default(),
+            gix::filter::plumbing::Pipeline::new(
+                gix::command::Context::default(),
+                OBJECT_HASH,
+                gix::filter::plumbing::pipeline::Options::default(),
+            ),
+            Vec::new(),
+            pipeline::Options::default(),
+        );
         let old: HashSet<RepoPath> = self.files(base)?.into_iter().collect();
+        let mut old_bytes = Vec::new();
+        let mut new_bytes = Vec::new();
         let mut files = Vec::new();
         for path in self.files(head)? {
             let in_file = |source| Error::InFile {
                 path: path.clone(),
                 source: Box::new(source),
             };
-            let old_bytes = if old.contains(&path) {
-                self.read_file(base, &path).map_err(in_file)?
+            let old_entry = if old.contains(&path) {
+                Some(self.file_entry(base, &path).map_err(in_file)?)
             } else {
-                Vec::new()
+                None
             };
-            let old_text = match String::from_utf8(old_bytes) {
-                Ok(text) => text,
-                Err(e) => {
-                    tracing::debug!("skipping {path}: not UTF-8 text: {e}");
-                    continue;
-                }
-            };
-            let new_text = match String::from_utf8(self.read_file(head, &path).map_err(in_file)?) {
-                Ok(text) => text,
-                Err(e) => {
-                    tracing::debug!("skipping {path}: not UTF-8 text: {e}");
-                    continue;
-                }
-            };
+            let new_entry = self.file_entry(head, &path).map_err(in_file)?;
+            let old_data = self
+                .diffable(
+                    &mut diffable,
+                    old_entry.as_ref(),
+                    &path,
+                    ResourceKind::OldOrSource,
+                    &mut old_bytes,
+                )
+                .map_err(in_file)?;
+            let new_data = self
+                .diffable(
+                    &mut diffable,
+                    Some(&new_entry),
+                    &path,
+                    ResourceKind::NewOrDestination,
+                    &mut new_bytes,
+                )
+                .map_err(in_file)?;
+            if [old_data, new_data]
+                .iter()
+                .any(|data| matches!(data, Some(pipeline::Data::Binary { .. })))
+            {
+                tracing::debug!("skipping {path}: binary");
+                continue;
+            }
             files.extend(changed_file(
                 &path,
-                &old_text,
-                &new_text,
+                &old_bytes,
+                &new_bytes,
                 context,
                 inter_hunk_context,
             )?);
         }
         Ok(Diff { files })
+    }
+
+    /// Writes the blob of `entry` into `out` as gix prepares it for a diff, and returns gix's
+    /// judgment of it: [`Data::Binary`](gix::diff::blob::pipeline::Data::Binary) leaves `out`
+    /// empty, as does no `entry`, a file that does not exist.
+    fn diffable(
+        &self,
+        pipeline: &mut gix::diff::blob::Pipeline,
+        entry: Option<&gix::objs::tree::Entry>,
+        path: &RepoPath,
+        kind: gix::diff::blob::ResourceKind,
+        out: &mut Vec<u8>,
+    ) -> Result<Option<gix::diff::blob::pipeline::Data>, Error> {
+        let Some(entry) = entry else {
+            out.clear();
+            return Ok(None);
+        };
+        let outcome = pipeline
+            .convert_to_diffable(
+                Some(&entry.oid),
+                entry.mode.kind(),
+                gix::bstr::BStr::new(path.as_str()),
+                kind,
+                // No attributes: whether a file is binary is judged by its content alone.
+                &mut |_, _| {},
+                &self.objects,
+                gix::diff::blob::pipeline::Mode::ToGit,
+                out,
+            )
+            .map_err(Error::git)?;
+        Ok(outcome.data)
     }
 }
 

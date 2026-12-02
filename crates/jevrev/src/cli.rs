@@ -172,8 +172,8 @@ enum Command {
         #[arg(long, value_name = "REV", value_parser = GitRevision::parse)]
         rev: Option<GitRevision>,
         /// Scan a diff, in git diff's syntax: A..B, the changes from A to B; A...B, from merge-base(A, B) to B; an empty side is HEAD; REV alone is rejected before any request; conflicts with --rev and --pr
-        #[arg(long, value_name = "A..B", value_parser = GitDiffSpec::parse)]
-        diff: Option<GitDiffSpec>,
+        #[arg(long, value_name = "A..B", value_parser = DiffRange::parse)]
+        diff: Option<DiffRange>,
         /// Scan pull request N's changes; conflicts with --rev and --diff
         #[arg(long, value_name = "N", value_parser = parse_positive)]
         pr: Option<NonZeroU64>,
@@ -817,17 +817,10 @@ async fn cmd_scan_github(
     github: &api::Client,
     token: &Token,
     rev: Option<&GitRevision>,
-    diff: Option<&GitDiffSpec>,
+    diff: Option<&DiffRange>,
     pr: Option<NonZeroU64>,
     checkout: Option<&Path>,
 ) -> Result<u8, Error> {
-    let diff = match diff {
-        Some(GitDiffSpec::Range(range)) => Some(range),
-        Some(GitDiffSpec::ToDisk { .. }) => {
-            bail!("--diff: give A..B or A...B; a GitHub repo has no files on disk")
-        }
-        None => None,
-    };
     if let Some(out) = checkout {
         checkout_dir(out)?;
     }

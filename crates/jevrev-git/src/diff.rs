@@ -1,4 +1,4 @@
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU32, NonZeroUsize};
 
 use gix::diff::blob::unified_diff::{ConsumeHunk, DiffLineKind, HunkHeader};
 
@@ -74,15 +74,11 @@ pub struct Hunk {
 }
 
 impl Hunk {
-    fn new(header: HunkHeader, section: String, lines: NonEmpty<Line>) -> Hunk {
-        let [old, new] = [
-            (header.before_hunk_start, header.before_hunk_len),
-            (header.after_hunk_start, header.after_hunk_len),
-        ]
-        .map(|(start, len)| {
+    fn new(header: Header, section: String, lines: NonEmpty<Line>) -> Hunk {
+        let [old, new] = [header.old, header.new].map(|span| {
             Some(LineRange::of_len(
-                NonZeroUsize::new(start as usize)?,
-                NonZeroUsize::new(len as usize)?,
+                NonZeroUsize::try_from(span.start.get()).expect("a u32 fits in a usize"),
+                NonZeroUsize::new(span.len as usize)?,
             ))
         });
         Hunk {
@@ -119,18 +115,72 @@ fn function_line(line: &[u8]) -> Option<&[u8]> {
     }
 }
 
-struct Collect(Vec<(HunkHeader, Vec<DiffLineKind>)>);
+/// A 1-based line number of a hunk header; [`LineNumber::index`] is its 0-based index, so the
+/// number itself cannot be used as one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LineNumber(NonZeroU32);
+
+impl LineNumber {
+    fn get(self) -> NonZeroU32 {
+        self.0
+    }
+
+    /// The 0-based index of this line.
+    fn index(self) -> usize {
+        (self.0.get() - 1) as usize
+    }
+}
+
+/// One side of a hunk: the line it starts at and how many lines it spans.
+#[derive(Debug, Clone, Copy)]
+struct Span {
+    start: LineNumber,
+    len: u32,
+}
+
+impl Span {
+    /// The number of lines between the end of `self` and the start of `next`.
+    fn gap_to(self, next: Span) -> u32 {
+        next.start.get().get() - (self.start.get().get() + self.len)
+    }
+}
+
+/// A hunk header, its line numbers converted from gix's as it is received.
+#[derive(Debug, Clone, Copy)]
+struct Header {
+    old: Span,
+    new: Span,
+}
+
+impl From<HunkHeader> for Header {
+    fn from(header: HunkHeader) -> Header {
+        let span = |start: u32, len| Span {
+            start: LineNumber(
+                NonZeroU32::new(start).expect("gix gives a hunk's start as an index plus one"),
+            ),
+            len,
+        };
+        Header {
+            old: span(header.before_hunk_start, header.before_hunk_len),
+            new: span(header.after_hunk_start, header.after_hunk_len),
+        }
+    }
+}
+
+struct Collect(Vec<(Header, Vec<DiffLineKind>)>);
 
 impl ConsumeHunk for Collect {
-    type Out = Vec<(HunkHeader, Vec<DiffLineKind>)>;
+    type Out = Vec<(Header, Vec<DiffLineKind>)>;
 
     fn consume_hunk(
         &mut self,
         header: HunkHeader,
         lines: &[(DiffLineKind, &[u8])],
     ) -> std::io::Result<()> {
-        self.0
-            .push((header, lines.iter().map(|(kind, _)| *kind).collect()));
+        self.0.push((
+            Header::from(header),
+            lines.iter().map(|(kind, _)| *kind).collect(),
+        ));
         Ok(())
     }
 
@@ -141,8 +191,8 @@ impl ConsumeHunk for Collect {
 
 pub(crate) fn changed_file(
     path: &RepoPath,
-    old: &str,
-    new: &str,
+    old: &[u8],
+    new: &[u8],
     context: u32,
     inter_hunk_context: u32,
 ) -> Result<Option<FileDiff>, Error> {
@@ -163,15 +213,15 @@ pub(crate) fn changed_file(
         source,
     })?;
 
-    let mut joined: Vec<(HunkHeader, Vec<DiffLineKind>)> = Vec::new();
+    let mut joined: Vec<(Header, Vec<DiffLineKind>)> = Vec::new();
     for (header, kinds) in emitted {
         if let Some((last, last_kinds)) = joined.last_mut() {
-            let gap = header.before_hunk_start - (last.before_hunk_start + last.before_hunk_len);
+            let gap = last.old.gap_to(header.old);
             if gap <= inter_hunk_context {
                 last_kinds.extend(std::iter::repeat_n(DiffLineKind::Context, gap as usize));
                 last_kinds.extend(kinds);
-                last.before_hunk_len += gap + header.before_hunk_len;
-                last.after_hunk_len += gap + header.after_hunk_len;
+                last.old.len += gap + header.old.len;
+                last.new.len += gap + header.new.len;
                 continue;
             }
         }
@@ -181,21 +231,22 @@ pub(crate) fn changed_file(
     let text = |token| input.interner[token];
     let mut hunks = Vec::new();
     let mut function: &[u8] = &[];
-    let mut searched_to: i64 = -1;
+    // The index of the first old line not yet searched for a function line.
+    let mut unsearched_from: usize = 0;
     for (header, kinds) in joined {
-        let old_start = header.before_hunk_start - 1;
-        let new_start = header.after_hunk_start - 1;
-        for l in ((searched_to + 1)..i64::from(old_start)).rev() {
-            if let Some(found) = function_line(text(input.before[l as usize]).as_bytes()) {
+        let old_start = header.old.start.index();
+        let new_start = header.new.start.index();
+        for l in (unsearched_from..old_start).rev() {
+            if let Some(found) = function_line(text(input.before[l])) {
                 function = found;
                 break;
             }
         }
-        searched_to = i64::from(old_start) - 1;
+        unsearched_from = old_start;
         let section = String::from_utf8_lossy(function).trim().to_string();
         let line_text = |token| {
             let line = text(token);
-            line.strip_suffix('\n').unwrap_or(line).as_bytes().to_vec()
+            line.strip_suffix(b"\n").unwrap_or(line).to_vec()
         };
         let mut before_index = old_start;
         let mut after_index = new_start;
@@ -203,18 +254,18 @@ pub(crate) fn changed_file(
         for kind in kinds {
             lines.push(match kind {
                 DiffLineKind::Context => {
-                    let line = Line::Unchanged(line_text(input.after[after_index as usize]));
+                    let line = Line::Unchanged(line_text(input.after[after_index]));
                     before_index += 1;
                     after_index += 1;
                     line
                 }
                 DiffLineKind::Add => {
-                    let line = Line::Added(line_text(input.after[after_index as usize]));
+                    let line = Line::Added(line_text(input.after[after_index]));
                     after_index += 1;
                     line
                 }
                 DiffLineKind::Remove => {
-                    let line = Line::Removed(line_text(input.before[before_index as usize]));
+                    let line = Line::Removed(line_text(input.before[before_index]));
                     before_index += 1;
                     line
                 }

@@ -5,8 +5,7 @@ mod pack;
 use std::sync::Arc;
 
 pub use fetch::{FetchError, Remote};
-pub(crate) use objects::Objects;
-pub use objects::ReadError;
+pub(crate) use objects::{OBJECT_HASH, Objects};
 pub use pack::PackError;
 pub(crate) use pack::pack;
 

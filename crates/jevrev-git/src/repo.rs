@@ -430,6 +430,28 @@ mod tests {
     }
 
     #[test]
+    fn a_binary_file_is_left_out_of_the_diff() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let base = committed(&root, &[("image.jpg", "\u{0}old\n"), ("text.txt", "old\n")]);
+        std::fs::write(root.join("image.jpg"), "\u{0}new\n").unwrap();
+        std::fs::write(root.join("text.txt"), "new\n").unwrap();
+
+        let snapshot = GitRepo::open(&root)
+            .unwrap()
+            .pack_working_tree(&base, 3)
+            .unwrap();
+
+        let changed: Vec<&str> = snapshot
+            .diff
+            .files
+            .iter()
+            .map(|f| f.path.as_str())
+            .collect();
+        assert_eq!(changed, ["text.txt"]);
+    }
+
+    #[test]
     fn a_snapshot_taken_from_a_subdirectory_holds_the_whole_work_tree() {
         let dir = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap();

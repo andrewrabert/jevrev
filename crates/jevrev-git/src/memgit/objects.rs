@@ -5,17 +5,9 @@ use std::sync::{Arc, Mutex};
 use gix::odb::pack;
 
 use super::Pack;
-use crate::error::Cause;
+use crate::error::Error;
 
-const OBJECT_HASH: gix::hash::Kind = gix::hash::Kind::Sha1;
-
-#[derive(Debug, thiserror::Error)]
-#[error("reading the pack")]
-pub struct ReadError(#[source] Cause);
-
-fn read_error(e: impl Into<Cause>) -> ReadError {
-    ReadError(e.into())
-}
+pub(crate) const OBJECT_HASH: gix::hash::Kind = gix::hash::Kind::Sha1;
 
 pub struct Objects {
     pack: Pack,
@@ -38,7 +30,7 @@ fn entry_bytes(range: pack::data::EntryRange, pack: &Arc<[u8]>) -> Option<&[u8]>
 }
 
 impl Objects {
-    pub fn new(pack: Pack) -> Result<Objects, ReadError> {
+    pub fn new(pack: Pack) -> Result<Objects, Error> {
         let bytes = pack.shared();
         let mut entries = pack::data::input::BytesToEntriesIter::new_from_header(
             &bytes[..],
@@ -46,7 +38,7 @@ impl Objects {
             pack::data::input::EntryDataMode::Crc32,
             OBJECT_HASH,
         )
-        .map_err(read_error)?;
+        .map_err(Error::git)?;
         let pack_version = entries.version();
         let mut index = Vec::new();
         pack::index::write_data_iter_to_stream(
@@ -66,11 +58,11 @@ impl Objects {
             None,
             pack_version,
         )
-        .map_err(read_error)?;
+        .map_err(Error::git)?;
         let index = pack::index::File::from_data(index, PathBuf::from("memory.idx"), OBJECT_HASH)
-            .map_err(read_error)?;
+            .map_err(Error::git)?;
         let data = pack::data::File::from_data(bytes, PathBuf::from("memory.pack"), OBJECT_HASH)
-            .map_err(read_error)?;
+            .map_err(Error::git)?;
         Ok(Objects {
             pack,
             data,
@@ -116,5 +108,17 @@ impl gix::objs::Find for Objects {
             decoded.kind,
             OBJECT_HASH,
         )))
+    }
+}
+
+impl gix::objs::FindHeader for Objects {
+    fn try_header(&self, id: &gix::hash::oid) -> gix::Result<Option<gix::objs::Header>> {
+        let mut buffer = Vec::new();
+        Ok(
+            gix::objs::Find::try_find(self, id, &mut buffer)?.map(|data| gix::objs::Header {
+                kind: data.kind,
+                size: data.data.len() as u64,
+            }),
+        )
     }
 }

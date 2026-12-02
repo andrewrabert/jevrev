@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use crate::id::GitObjectId;
-use crate::memgit::{PackError, ReadError};
+use crate::memgit::PackError;
 use crate::path::{InvalidRepoPath, RepoPath};
 use crate::revision::GitRevision;
 
@@ -64,8 +64,6 @@ pub enum Error {
     },
     #[error(transparent)]
     Pack(#[from] PackError),
-    #[error(transparent)]
-    ReadPack(#[from] ReadError),
     #[error(transparent)]
     Git(Cause),
 }

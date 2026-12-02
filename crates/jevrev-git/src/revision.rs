@@ -68,6 +68,24 @@ pub struct InvalidDiffSpec {
     pub text: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{text:?} is not A..B or A...B")]
+pub struct InvalidDiffRange {
+    pub text: String,
+}
+
+impl DiffRange {
+    /// Parses A..B or A...B, as [`GitDiffSpec::parse`] does, refusing a diff to the files on disk.
+    pub fn parse(diff: &str) -> Result<DiffRange, InvalidDiffRange> {
+        match GitDiffSpec::parse(diff) {
+            Ok(GitDiffSpec::Range(range)) => Ok(range),
+            Ok(GitDiffSpec::ToDisk { .. }) | Err(_) => Err(InvalidDiffRange {
+                text: diff.to_string(),
+            }),
+        }
+    }
+}
+
 impl GitDiffSpec {
     pub fn parse(diff: &str) -> Result<GitDiffSpec, InvalidDiffSpec> {
         let not_a_diff = || InvalidDiffSpec {
