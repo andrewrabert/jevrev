@@ -142,9 +142,9 @@ enum Command {
         group(clap::ArgGroup::new("selection").required(true).multiple(false).args(["rev", "diff"]))
     )]
     ScanGit {
-        /// Directory in a git repository to scan; findings are relative to it
-        #[arg(value_name = "DIR")]
-        dir: PathBuf,
+        /// Find the git repository from DIR, as git does from its working directory, instead of from the current directory; the whole repository is scanned either way, and findings are relative to its top; narrow the scan with --include and --exclude
+        #[arg(long, value_name = "DIR")]
+        repository: Option<PathBuf>,
         /// Scan the files at REV; conflicts with --diff; one of the two is required
         #[arg(long, value_name = "REV", value_parser = GitRevision::parse)]
         rev: Option<GitRevision>,
@@ -639,18 +639,21 @@ async fn cmd_scan(scan: Scan<'_>, path: &Path, no_ignore: bool) -> Result<u8, Er
 
 async fn cmd_scan_git(
     scan: Scan<'_>,
-    dir: &Path,
+    repository: Option<&Path>,
     rev: Option<&GitRevision>,
     diff: Option<&GitDiffSpec>,
 ) -> Result<u8, Error> {
-    let root = std::fs::canonicalize(dir).with_context(|| shown(dir))?;
-    if !root.is_dir() {
-        bail!("{} is not a directory", shown(dir));
-    }
-    let name = utf8_root(dir, &root)?;
-    let Ok(repo) = GitRepo::open(&root) else {
-        bail!("{name} is not in a git repository");
+    let start = match repository {
+        Some(dir) => {
+            if !dir.is_dir() {
+                bail!("--repository: {} is not a directory", shown(dir));
+            }
+            dir.to_path_buf()
+        }
+        None => std::env::current_dir().context("current directory")?,
     };
+    let repo = GitRepo::open(&start)?;
+    let name = utf8_root(&start, repo.root())?;
     let (selection, commits, id, changes) = match (rev, diff) {
         (Some(rev), _) => {
             let rev = repo.resolve_rev(rev)?;
@@ -918,13 +921,13 @@ async fn run(cli: Cli) -> Result<u8, Error> {
             cmd_scan(scan, &path, no_ignore).await
         }
         Command::ScanGit {
-            dir,
+            repository,
             rev,
             diff,
             scan,
         } => {
             let scan = scan.resolve(file, &environment)?;
-            cmd_scan_git(scan, &dir, rev.as_ref(), diff.as_ref()).await
+            cmd_scan_git(scan, repository.as_deref(), rev.as_ref(), diff.as_ref()).await
         }
         Command::ScanGithub {
             github,

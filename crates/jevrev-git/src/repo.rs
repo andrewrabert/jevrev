@@ -28,6 +28,20 @@ pub struct WorkingTree {
     pub untracked: Vec<RepoPath>,
 }
 
+/// A path git gives, relative to the work tree's top.
+fn repo_path(raw: &[u8]) -> Result<RepoPath, Error> {
+    let invalid = |source| Error::Path {
+        path: String::from_utf8_lossy(raw).into_owned(),
+        source,
+    };
+    let text = std::str::from_utf8(raw).map_err(|_| {
+        invalid(crate::path::InvalidRepoPath::NotUtf8(
+            String::from_utf8_lossy(raw).into_owned(),
+        ))
+    })?;
+    RepoPath::from_path(Path::new(text)).map_err(invalid)
+}
+
 #[derive(Debug)]
 pub struct WorkingTreePack {
     pub commits: PackedCommits,
@@ -36,43 +50,35 @@ pub struct WorkingTreePack {
     pub untracked: Vec<RepoPath>,
 }
 
+/// A git repository with a work tree; every path it gives is relative to the work tree's top.
 #[derive(Debug, Clone)]
 pub struct GitRepo {
     repo: gix::Repository,
-    subfolder: Option<PathBuf>,
     root: PathBuf,
 }
 
 impl GitRepo {
-    pub fn discover(root: &Path) -> Result<Option<GitRepo>, Error> {
-        let repo = match gix::discover(root) {
+    /// The repository `start` is in, found as git finds it: from `start` up through its parents.
+    pub fn discover(start: &Path) -> Result<Option<GitRepo>, Error> {
+        let repo = match gix::discover(start) {
             Ok(repo) => repo,
             Err(e) if e.is_not_found() => return Ok(None),
             Err(e) => return Err(Error::git(e)),
         };
         let workdir = repo
             .workdir()
-            .ok_or_else(|| Error::Bare(root.to_path_buf()))?;
-        let top = std::fs::canonicalize(workdir).map_err(Error::io(workdir))?;
-        let resolved = std::fs::canonicalize(root).map_err(Error::io(root))?;
-        let relative = resolved.strip_prefix(&top).map_err(|_| Error::Outside {
-            path: resolved.clone(),
-            top: top.clone(),
-        })?;
-        let subfolder = if relative.as_os_str().is_empty() {
-            None
-        } else {
-            Some(relative.to_path_buf())
-        };
-        Ok(Some(GitRepo {
-            repo,
-            subfolder,
-            root: resolved,
-        }))
+            .ok_or_else(|| Error::Bare(start.to_path_buf()))?;
+        let root = std::fs::canonicalize(workdir).map_err(Error::io(workdir))?;
+        Ok(Some(GitRepo { repo, root }))
     }
 
-    pub fn open(root: &Path) -> Result<GitRepo, Error> {
-        GitRepo::discover(root)?.ok_or_else(|| Error::NotARepository(root.to_path_buf()))
+    pub fn open(start: &Path) -> Result<GitRepo, Error> {
+        GitRepo::discover(start)?.ok_or_else(|| Error::NotARepository(start.to_path_buf()))
+    }
+
+    /// The top of the work tree, canonicalized.
+    pub fn root(&self) -> &Path {
+        &self.root
     }
 
     fn commit(&self, revision: &GitRevision) -> Result<gix::Commit<'_>, Error> {
@@ -129,9 +135,7 @@ impl GitRepo {
         let index = self.repo.index_or_empty().map_err(Error::git)?;
         let mut tracked = Vec::new();
         for entry in index.entries() {
-            let Some(path) = self.in_opened_directory(entry.path(&index))? else {
-                continue;
-            };
+            let path = repo_path(entry.path(&index))?;
             let file = path.on_disk(&self.root);
             match std::fs::symlink_metadata(&file) {
                 Ok(metadata) if metadata.is_file() => tracked.push(path),
@@ -164,39 +168,17 @@ impl GitRepo {
             {
                 continue;
             }
-            if let Some(path) = self.in_opened_directory(&entry.rela_path)? {
-                untracked.push(path);
-            }
+            untracked.push(repo_path(&entry.rela_path)?);
         }
         tracked.sort();
         untracked.sort();
         Ok(WorkingTree { tracked, untracked })
     }
 
-    fn in_opened_directory(&self, raw: &[u8]) -> Result<Option<RepoPath>, Error> {
-        let invalid = |source| Error::Path {
-            path: String::from_utf8_lossy(raw).into_owned(),
-            source,
-        };
-        let text = std::str::from_utf8(raw).map_err(|_| {
-            invalid(crate::path::InvalidRepoPath::NotUtf8(
-                String::from_utf8_lossy(raw).into_owned(),
-            ))
-        })?;
-        let relative = match &self.subfolder {
-            Some(subfolder) => match Path::new(text).strip_prefix(subfolder) {
-                Ok(relative) => relative,
-                Err(_) => return Ok(None),
-            },
-            None => Path::new(text),
-        };
-        RepoPath::from_path(relative).map(Some).map_err(invalid)
-    }
-
     pub fn pack(&self, commits: &[&GitObjectId]) -> Result<PackedCommits, Error> {
         let ids: Vec<gix::hash::ObjectId> = commits.iter().map(|c| c.to_gix()).collect();
         let pack = memgit::pack(&self.repo, &ids)?;
-        PackedCommits::under(pack, self.subfolder.clone())
+        PackedCommits::new(pack)
     }
 
     pub fn pack_working_tree(
@@ -217,16 +199,6 @@ impl GitRepo {
         }
         let repo = self.repo.clone().with_object_memory();
         let mut editor = repo.edit_tree(repo.empty_tree().id).map_err(Error::git)?;
-        let prefix = match &self.subfolder {
-            Some(subfolder) => {
-                let text = subfolder.to_str().ok_or_else(|| Error::Path {
-                    path: subfolder.display().to_string(),
-                    source: crate::path::InvalidRepoPath::NotUtf8(subfolder.display().to_string()),
-                })?;
-                format!("{text}/")
-            }
-            None => String::new(),
-        };
         for path in tracked.iter().chain(&kept) {
             let file = path.on_disk(&self.root);
             let contents = std::fs::read(&file).map_err(Error::io(&file))?;
@@ -237,12 +209,12 @@ impl GitRepo {
                 gix::object::tree::EntryKind::Blob
             };
             editor
-                .upsert(format!("{prefix}{path}"), kind, blob)
+                .upsert(path.as_str(), kind, blob)
                 .map_err(Error::git)?;
         }
         let snapshot = editor.write().map_err(Error::git)?.detach();
         let pack = memgit::pack(&repo, &[base.to_gix(), snapshot])?;
-        let commits = PackedCommits::under(pack, self.subfolder.clone())?;
+        let commits = PackedCommits::new(pack)?;
         let tree = GitObjectId::from_gix(snapshot);
         let mut diff = commits.changes_between_commits(base, &tree, context, 0)?;
         diff.files.retain(|file| !kept.contains(&file.path));
@@ -325,18 +297,23 @@ mod tests {
     }
 
     #[test]
-    fn a_commit_is_read_from_its_pack_under_the_scanned_directory() {
+    fn a_repository_opened_from_a_subdirectory_is_read_from_its_top() {
         let dir = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap();
         let commit = committed(&root, &[("top.txt", "top\n"), ("sub/a.txt", "a\n")]);
-        let commits = GitRepo::open(&root.join("sub"))
-            .unwrap()
-            .pack(&[&commit])
-            .unwrap();
+        let repo = GitRepo::open(&root.join("sub")).unwrap();
+        assert_eq!(repo.root(), root);
+        let commits = repo.pack(&[&commit]).unwrap();
         drop(dir);
 
-        assert_eq!(names(&commits.files(&commit).unwrap()), ["a.txt"]);
-        assert_eq!(commits.read_file(&commit, &path("a.txt")).unwrap(), b"a\n");
+        assert_eq!(
+            names(&commits.files(&commit).unwrap()),
+            ["sub/a.txt", "top.txt"]
+        );
+        assert_eq!(
+            commits.read_file(&commit, &path("sub/a.txt")).unwrap(),
+            b"a\n"
+        );
     }
 
     #[test]
@@ -389,7 +366,7 @@ mod tests {
     }
 
     #[test]
-    fn a_snapshot_of_a_subdirectory_holds_only_its_files() {
+    fn a_snapshot_taken_from_a_subdirectory_holds_the_whole_work_tree() {
         let dir = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap();
         let base = committed(&root, &[("top.txt", "top\n"), ("sub/a.txt", "a\n")]);
@@ -403,7 +380,7 @@ mod tests {
 
         assert_eq!(
             names(&snapshot.commits.files(&snapshot.tree).unwrap()),
-            ["a.txt"]
+            ["sub/a.txt", "top.txt"]
         );
         let changed: Vec<&str> = snapshot
             .diff
@@ -411,6 +388,6 @@ mod tests {
             .iter()
             .map(|f| f.path.as_str())
             .collect();
-        assert_eq!(changed, ["a.txt"]);
+        assert_eq!(changed, ["sub/a.txt", "top.txt"]);
     }
 }
