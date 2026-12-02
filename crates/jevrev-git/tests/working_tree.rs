@@ -16,7 +16,7 @@ fn stage(repo: &gix::Repository, root: &Path, paths: &[&str]) {
     let tree = editor.write().unwrap();
     repo.index_from_tree(&tree)
         .unwrap()
-        .write(Default::default())
+        .write(Default::default(), Default::default())
         .unwrap();
 }
 

@@ -278,7 +278,7 @@ mod tests {
         let tree = editor.write().unwrap().detach();
         repo.index_from_tree(&tree)
             .unwrap()
-            .write(Default::default())
+            .write(Default::default(), Default::default())
             .unwrap();
         let signature = gix::actor::SignatureRef {
             name: "t".into(),

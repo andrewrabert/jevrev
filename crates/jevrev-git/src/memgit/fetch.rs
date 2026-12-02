@@ -64,7 +64,7 @@ impl Remote {
         self.authenticate = Box::new(move |action| match action {
             gix::credentials::helper::Action::Get(context) => {
                 Ok(Some(gix::credentials::protocol::Outcome {
-                    identity: gix::sec::identity::Account {
+                    credentials: gix::sec::identity::Credentials::UsernamePassword {
                         username: username.clone(),
                         password: password.clone(),
                         oauth_refresh_token: None,

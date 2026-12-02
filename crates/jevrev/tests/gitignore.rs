@@ -88,7 +88,7 @@ fn patterns_match_as_git_does() {
         (
             &["[[:alpha:]]"],
             &[
-                ("a", Check::Unmatched),
+                ("a", Check::Included),
                 (":", Check::Unmatched),
                 ("[", Check::Unmatched),
                 ("]", Check::Unmatched),
