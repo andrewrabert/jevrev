@@ -316,6 +316,70 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_checkout_writes_every_entry_of_the_tree() {
+        use gix::object::tree::EntryKind;
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let repo = gix::init(&root).unwrap();
+        let mut editor = repo.edit_tree(repo.empty_tree().id).unwrap();
+        for (path, kind, data) in [
+            ("sub/a.txt", EntryKind::Blob, "a\n"),
+            ("run.sh", EntryKind::BlobExecutable, "#!/bin/sh\n"),
+            ("link", EntryKind::Link, "sub/a.txt"),
+        ] {
+            let blob = repo.write_blob(data).unwrap();
+            editor.upsert(path, kind, blob).unwrap();
+        }
+        let tree = editor.write().unwrap().detach();
+        let signature = gix::actor::SignatureRef {
+            name: "t".into(),
+            email: "t@t".into(),
+            time: "0 +0000",
+        };
+        let commit = GitObjectId::from_gix(
+            repo.commit_as(
+                signature,
+                signature,
+                "HEAD",
+                "commit",
+                tree,
+                std::iter::empty::<gix::hash::ObjectId>(),
+            )
+            .unwrap()
+            .detach(),
+        );
+        let commits = GitRepo::open(&root).unwrap().pack(&[&commit]).unwrap();
+        drop(dir);
+        let out = tempfile::tempdir().unwrap();
+
+        commits.checkout(&commit, out.path()).unwrap();
+
+        let out = out.path();
+        let mode = |path: &str| {
+            std::fs::symlink_metadata(out.join(path))
+                .unwrap()
+                .permissions()
+                .mode()
+        };
+        assert_eq!(std::fs::read(out.join("sub/a.txt")).unwrap(), b"a\n");
+        assert_eq!(mode("sub/a.txt") & 0o111, 0);
+        assert_eq!(std::fs::read(out.join("run.sh")).unwrap(), b"#!/bin/sh\n");
+        assert_ne!(mode("run.sh") & 0o111, 0);
+        assert_eq!(
+            std::fs::read_link(out.join("link")).unwrap(),
+            Path::new("sub/a.txt")
+        );
+        let mut names: Vec<_> = std::fs::read_dir(out)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["link", "run.sh", "sub"]);
+    }
+
     #[test]
     fn the_working_tree_is_snapshotted_into_the_pack_without_writing_the_repository() {
         let dir = tempfile::tempdir().unwrap();

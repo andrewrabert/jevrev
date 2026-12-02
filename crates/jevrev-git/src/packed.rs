@@ -1,5 +1,8 @@
 use std::collections::HashSet;
 
+use std::io::Write as _;
+use std::path::Path;
+
 use crate::diff::{Diff, changed_file};
 use crate::error::Error;
 use crate::id::GitObjectId;
@@ -82,6 +85,50 @@ impl PackedCommits {
             .collect()
     }
 
+    /// Writes every entry of the tree of commit `id` (or of tree `id`) under `out`, an existing
+    /// directory: each blob as a file, executable for mode 100755, each symlink as a symlink, and
+    /// each tree, and each submodule's commit, as a directory.
+    pub fn checkout(&self, id: &GitObjectId, out: &Path) -> Result<(), Error> {
+        use gix::objs::FindExt as _;
+        use gix::objs::tree::EntryKind;
+        let root = self.root(id)?;
+        let mut buffer = Vec::new();
+        let tree = self
+            .objects
+            .find_tree_iter(&root, &mut buffer)
+            .map_err(Error::git)?;
+        let mut recorder = gix::traverse::tree::Recorder::default();
+        gix::traverse::tree::breadthfirst(
+            tree,
+            gix::traverse::tree::breadthfirst::State::default(),
+            &self.objects,
+            &mut recorder,
+        )
+        .map_err(Error::git)?;
+        let mut blob = Vec::new();
+        for entry in recorder.records {
+            let path = RepoPath::from_bytes(&entry.filepath)
+                .map_err(|source| Error::Path {
+                    path: entry.filepath.to_string(),
+                    source,
+                })?
+                .on_disk(out);
+            let written = match entry.mode.kind() {
+                EntryKind::Tree | EntryKind::Commit => std::fs::create_dir(&path),
+                EntryKind::Blob | EntryKind::BlobExecutable | EntryKind::Link => {
+                    let data = &self
+                        .objects
+                        .find_blob(&entry.oid, &mut blob)
+                        .map_err(Error::git)?
+                        .data;
+                    write_entry(&path, entry.mode.kind(), data)
+                }
+            };
+            written.map_err(Error::io(&path))?;
+        }
+        Ok(())
+    }
+
     pub fn read_file(&self, commit: &GitObjectId, path: &RepoPath) -> Result<Vec<u8>, Error> {
         use gix::objs::FindExt as _;
         let missing = || Error::NoSuchFile {
@@ -153,5 +200,40 @@ impl PackedCommits {
             )?);
         }
         Ok(Diff { files })
+    }
+}
+
+/// Writes blob `data` at `path`, which must not exist, as an entry of `kind`.
+fn write_entry(path: &Path, kind: gix::objs::tree::EntryKind, data: &[u8]) -> std::io::Result<()> {
+    use gix::objs::tree::EntryKind;
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        if kind == EntryKind::Link {
+            return std::os::unix::fs::symlink(std::ffi::OsStr::from_bytes(data), path);
+        }
+        let mode = if kind == EntryKind::BlobExecutable {
+            0o777
+        } else {
+            0o666
+        };
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .open(path)?
+            .write_all(data)
+    }
+    #[cfg(not(unix))]
+    {
+        if kind == EntryKind::Link {
+            return Err(std::io::Error::other("symlinks are not supported here"));
+        }
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)?
+            .write_all(data)
     }
 }
