@@ -1,14 +1,10 @@
-use std::num::NonZeroUsize;
-
 use anstyle::{AnsiColor, Color, Effects, Style};
 
 use crate::jev::api::Probability;
-use crate::state::StateKind;
-use crate::store::{Finding, Review, Source, Verdict};
-use crate::templates::{self, ReportRule, Template, by_rule};
+use crate::session::{Finding, Review, Source, Verdict};
+use crate::templates::{ReportRule, Templates, by_rule};
 
 const LOCATION: Style = Style::new().effects(Effects::BOLD);
-const INDEX: Style = Style::new().effects(Effects::DIMMED);
 const RULE: Style = Style::new().fg_color(Some(Color::Ansi(AnsiColor::Yellow)));
 const STATE: Style = Style::new().fg_color(Some(Color::Ansi(AnsiColor::Cyan)));
 
@@ -49,53 +45,14 @@ pub fn findings_listing<'f>(findings: impl IntoIterator<Item = &'f Finding>) -> 
         };
         let p = probability_style(f.finding.probability);
         out.push_str(&format!(
-            "{LOCATION}{}:{lines}{LOCATION:#} {INDEX}[{}]{INDEX:#} {RULE}{}{RULE:#} \
+            "{LOCATION}{}:{lines}{LOCATION:#} {RULE}{}{RULE:#} \
              {p}{:.2}{p:#} {STATE}{}{STATE:#}\n    {}\n",
             f.finding.file,
-            f.index,
             f.finding.rule,
             f.finding.probability.into_inner(),
             f.finding.state.as_ref(),
             f.finding.flags
         ));
-    }
-    out
-}
-
-#[derive(serde::Serialize)]
-struct PendingLine<'f> {
-    accepted: &'f str,
-    end: NonZeroUsize,
-    file: &'f str,
-    flags: &'f str,
-    index: i64,
-    probability: Probability,
-    rule: &'f str,
-    start: NonZeroUsize,
-    state: StateKind,
-    violation: &'f str,
-}
-
-pub fn pending_lines(review: &Review) -> String {
-    let mut out = String::new();
-    for f in &review.findings {
-        if f.judgment.is_some() {
-            continue;
-        }
-        let line = PendingLine {
-            accepted: &f.finding.accepted,
-            end: f.finding.line_range.end(),
-            file: &f.finding.file,
-            flags: &f.finding.flags,
-            index: f.index,
-            probability: f.finding.probability,
-            rule: &f.finding.rule,
-            start: f.finding.line_range.start(),
-            state: f.finding.state,
-            violation: &f.finding.violation,
-        };
-        out.push_str(&serde_json::to_string(&line).expect("a finding serializes"));
-        out.push('\n');
     }
     out
 }
@@ -110,10 +67,16 @@ struct FrontMatter<'r> {
     findings: usize,
     confirmed: usize,
     rejected: usize,
+    #[serde(skip_serializing_if = "is_zero")]
+    pending: usize,
     #[serde(skip_serializing_if = "<[String]>::is_empty")]
     include: &'r [String],
     #[serde(skip_serializing_if = "<[String]>::is_empty")]
     exclude: &'r [String],
+}
+
+fn is_zero(count: &usize) -> bool {
+    *count == 0
 }
 
 fn front_matter(review: &Review) -> String {
@@ -122,6 +85,7 @@ fn front_matter(review: &Review) -> String {
         findings: review.findings.len(),
         confirmed: review.count(Verdict::Confirmed),
         rejected: review.count(Verdict::Rejected),
+        pending: review.pending(),
         include: &review.include,
         exclude: &review.exclude,
     };
@@ -137,13 +101,10 @@ struct ReviewText<'f> {
     rules: Vec<ReportRule<'f>>,
 }
 
-pub fn review_markdown(review: &Review) -> String {
+pub fn review_markdown(templates: &Templates, review: &Review) -> Result<String, minijinja::Error> {
     let found = review.confirmed();
-    templates::render(
-        Template::Review,
-        &ReviewText {
-            front_matter: front_matter(review),
-            rules: by_rule(&found),
-        },
-    )
+    templates.review(&ReviewText {
+        front_matter: front_matter(review),
+        rules: by_rule(&found),
+    })
 }

@@ -2,6 +2,7 @@ use crate::Error;
 use crate::gitignore::Pattern;
 use crate::jev::api::Probability;
 use anyhow::anyhow;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -88,11 +89,32 @@ impl RuleSet {
         })
     }
 
-    pub fn load(path: &std::path::Path) -> Result<RuleSet, Error> {
+    pub fn load(path: &Path) -> Result<RuleSet, Error> {
+        RuleFile::read(path)?.parse()
+    }
+}
+
+/// A rule set's file: its path and its text, as read.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RuleFile {
+    pub path: PathBuf,
+    pub text: String,
+}
+
+impl RuleFile {
+    pub fn read(path: &Path) -> Result<RuleFile, Error> {
         let text = std::fs::read(path)
             .map_err(|e| e.to_string())
             .and_then(|bytes| String::from_utf8(bytes).map_err(|e| e.to_string()))
             .map_err(|cause| anyhow!("rule set {}: {cause}", path.display()))?;
-        RuleSet::parse(&text).map_err(|cause| anyhow!("rule set {}: {cause}", path.display()))
+        Ok(RuleFile {
+            path: path.to_path_buf(),
+            text,
+        })
+    }
+
+    pub fn parse(&self) -> Result<RuleSet, Error> {
+        RuleSet::parse(&self.text)
+            .map_err(|cause| anyhow!("rule set {}: {cause}", self.path.display()))
     }
 }

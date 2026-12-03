@@ -1,0 +1,23 @@
+---
+source:
+  LocalDir:
+    path: /srv/jevrev fixtures/dir
+findings: 4
+confirmed: 3
+rejected: 1
+include:
+- "*.py"
+- src/
+exclude:
+- "!keep"
+- "#x"
+---
+
+### Added code swallows an error.
+
+- README.md:1-40: Same rule, other file.
+- src/app.py:3-9: The except clause drops the error.
+
+### Tab	here and "quotes".
+
+- lib/ü.rs:5-6: Unicode   separator.

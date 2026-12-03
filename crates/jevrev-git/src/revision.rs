@@ -2,7 +2,7 @@ use crate::id::GitObjectId;
 
 #[nutype::nutype(
     validate(regex = r"^[^\s\x00-\x1f\x7f-][^\s\x00-\x1f\x7f]*$"),
-    derive(Debug, Clone, PartialEq, Eq, Display, Deref)
+    derive(Debug, Clone, PartialEq, Eq, Display, Deref, Serialize, Deserialize)
 )]
 pub struct GitRevision(String);
 
@@ -72,6 +72,51 @@ pub struct InvalidDiffSpec {
 #[error("{text:?} is not A..B or A...B")]
 pub struct InvalidDiffRange {
     pub text: String,
+}
+
+impl std::fmt::Display for DiffRange {
+    /// The range in git diff's syntax: A..B, or A...B from merge-base(A, B).
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let separator = match self.from {
+            DiffBase::Base => "..",
+            DiffBase::MergeBase => "...",
+        };
+        write!(f, "{}{separator}{}", self.base, self.head)
+    }
+}
+
+impl std::fmt::Display for GitDiffSpec {
+    /// The diff in git diff's syntax: REV alone for the changes from REV to the files on disk.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            GitDiffSpec::ToDisk { base } => base.fmt(f),
+            GitDiffSpec::Range(range) => range.fmt(f),
+        }
+    }
+}
+
+impl serde::Serialize for DiffRange {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for DiffRange {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<DiffRange, D::Error> {
+        DiffRange::parse(&String::deserialize(deserializer)?).map_err(serde::de::Error::custom)
+    }
+}
+
+impl serde::Serialize for GitDiffSpec {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for GitDiffSpec {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<GitDiffSpec, D::Error> {
+        GitDiffSpec::parse(&String::deserialize(deserializer)?).map_err(serde::de::Error::custom)
+    }
 }
 
 impl DiffRange {

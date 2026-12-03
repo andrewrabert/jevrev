@@ -13,7 +13,6 @@
    "accepted": "",
    "state": "language"
   },
-  "index": 1,
   "judgment": null
  },
  {
@@ -30,7 +29,6 @@
    "accepted": "raise",
    "state": "hunk"
   },
-  "index": 2,
   "judgment": null
  },
  {
@@ -47,7 +45,6 @@
    "accepted": "",
    "state": "hunk"
   },
-  "index": 3,
   "judgment": null
  },
  {
@@ -64,7 +61,6 @@
    "accepted": "",
    "state": "language"
   },
-  "index": 4,
   "judgment": null
  },
  {
@@ -81,7 +77,6 @@
    "accepted": "",
    "state": "language"
   },
-  "index": 5,
   "judgment": null
  },
  {
@@ -98,7 +93,6 @@
    "accepted": "",
    "state": "language"
   },
-  "index": 6,
   "judgment": null
  }
 ]

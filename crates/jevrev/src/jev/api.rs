@@ -110,6 +110,10 @@ impl Model {
         }
         Ok(Model(value.to_string()))
     }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -130,7 +134,7 @@ pub struct Client {
     api_key: ApiKey,
     url: url::Url,
     model: Model,
-    cache: Option<Cache>,
+    caches: Vec<Cache>,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
@@ -232,9 +236,9 @@ impl Client {
         base_url: &BaseUrl,
         model: Model,
         timeout: Timeout,
-        cache: Option<Cache>,
+        caches: Vec<Cache>,
     ) -> Result<Client, Error> {
-        Client::build(api_key, base_url, model, timeout, cache, None)
+        Client::build(api_key, base_url, model, timeout, caches, None)
     }
 
     #[cfg(test)]
@@ -242,7 +246,7 @@ impl Client {
         api_key: ApiKey,
         base_url: &BaseUrl,
         model: Model,
-        cache: Option<Cache>,
+        caches: Vec<Cache>,
         transport: std::sync::Arc<dyn reqwest_middleware::Middleware>,
     ) -> Result<Client, Error> {
         Client::build(
@@ -250,7 +254,7 @@ impl Client {
             base_url,
             model,
             Timeout::default(),
-            cache,
+            caches,
             Some(transport),
         )
     }
@@ -260,7 +264,7 @@ impl Client {
         base_url: &BaseUrl,
         model: Model,
         timeout: Timeout,
-        cache: Option<Cache>,
+        caches: Vec<Cache>,
         transport: Option<std::sync::Arc<dyn reqwest_middleware::Middleware>>,
     ) -> Result<Client, Error> {
         let mut builder = reqwest::Client::builder()
@@ -283,7 +287,7 @@ impl Client {
             api_key,
             url: base_url.systemone(),
             model,
-            cache,
+            caches,
         })
     }
 
@@ -302,24 +306,32 @@ impl Client {
                 .map_err(|e| anyhow!("POST {}: {e}", self.url))
         };
         let key = CacheKey::new(&ask_request, &request.questions);
-        if let Some(cache) = &self.cache
-            && let Some(answers) = cache.get(&key).await?
-        {
-            return Ok(answers);
+        for (n, cache) in self.caches.iter().enumerate() {
+            if let Some(answers) = cache.get(&key).await? {
+                for earlier in &self.caches[..n] {
+                    earlier.put(&key, &answers)?;
+                }
+                return Ok(answers);
+            }
         }
         let response = self.ask_request(&ask_request).await?;
         let answers = answers(&response)?;
-        if let Some(cache) = &self.cache {
-            cache.put(&key, &answers);
+        for cache in &self.caches {
+            cache.put(&key, &answers)?;
         }
         Ok(answers)
     }
 
+    /// Writes every answer the caches hold back; the first error, after every cache is done.
     pub fn finish(&self) -> Result<(), Error> {
-        match &self.cache {
-            Some(cache) => cache.finish(),
-            None => Ok(()),
+        let mut first = Ok(());
+        for cache in &self.caches {
+            let done = cache.finish();
+            if first.is_ok() {
+                first = done;
+            }
         }
+        first
     }
 
     async fn ask_request(&self, request: &AskRequest) -> Result<SystemOneResponse, Error> {
@@ -612,9 +624,12 @@ mod tests {
             ApiKey::try_new("key").unwrap(),
             &BaseUrl::try_new("https://jev.test").unwrap(),
             Model::try_new("fartburger").unwrap(),
-            cache.map(|dir| {
-                Cache::open(&CacheFile::try_new(dir.join("cache.redb")).unwrap()).unwrap()
-            }),
+            cache
+                .map(|dir| {
+                    Cache::open(&CacheFile::try_new(dir.join("cache.redb")).unwrap()).unwrap()
+                })
+                .into_iter()
+                .collect(),
             Arc::clone(transport),
         )
         .unwrap()
@@ -701,6 +716,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_cached_answer_that_does_not_decode_is_an_error() {
+        let (transport, requests) = serve();
+        let dir = tempfile::tempdir().unwrap();
+        let first = client(&transport, Some(dir.path()));
+        ask(&first, "state").await;
+        first.finish().unwrap();
+        drop(first);
+        let (key, _) = entries(dir.path()).remove(0);
+        {
+            let db = database(dir.path());
+            let write = db.begin_write().unwrap();
+            write
+                .open_table(ANSWERS)
+                .unwrap()
+                .insert(key.as_slice(), [0xff_u8; 3].as_slice())
+                .unwrap();
+            write.commit().unwrap();
+        }
+        let second = client(&transport, Some(dir.path()));
+        let error = second.ask(questions(), "state".into()).await.unwrap_err();
+        assert!(
+            format!("{error:#}").contains("does not decode"),
+            "{error:#}"
+        );
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
     async fn each_request_has_its_own_entry() {
         let (transport, requests) = serve();
         let dir = tempfile::tempdir().unwrap();
@@ -740,33 +783,6 @@ mod tests {
         uncached.finish().unwrap();
         assert_eq!(entries(dir.path()).len(), 1);
         assert_eq!(requests.load(Ordering::SeqCst), 3);
-    }
-
-    #[tokio::test]
-    async fn an_entry_that_does_not_decode_is_asked_and_rewritten() {
-        let (transport, requests) = serve();
-        let dir = tempfile::tempdir().unwrap();
-        let first = client(&transport, Some(dir.path()));
-        ask(&first, "state").await;
-        first.finish().unwrap();
-        drop(first);
-        let [(key, written)] = entries(dir.path()).try_into().unwrap();
-        {
-            let db = database(dir.path());
-            let write = db.begin_write().unwrap();
-            write
-                .open_table(ANSWERS)
-                .unwrap()
-                .insert(key.as_slice(), b"not postcard".as_slice())
-                .unwrap();
-            write.commit().unwrap();
-        }
-        let second = client(&transport, Some(dir.path()));
-        assert_eq!(ask(&second, "state").await, answers());
-        second.finish().unwrap();
-        drop(second);
-        assert_eq!(requests.load(Ordering::SeqCst), 2);
-        assert_eq!(entries(dir.path()), [(key, written)]);
     }
 
     #[tokio::test]

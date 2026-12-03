@@ -10,13 +10,13 @@ pub mod languages;
 pub mod lines;
 pub mod non_empty;
 pub mod output;
-pub mod pr_review;
 pub mod rules;
 pub mod scan;
+pub mod session;
 pub mod source_path;
 pub mod state;
-pub mod store;
 pub mod templates;
+pub mod verify;
 
 pub use anyhow::Error;
 

@@ -14,11 +14,17 @@ anstyle.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 dotenvy.workspace = true
+etcetera.workspace = true
 futures.workspace = true
+globset.workspace = true
+grep-printer.workspace = true
+grep-regex.workspace = true
+grep-searcher.workspace = true
 jevrev-git = { path = "../jevrev-git" }
 jevrev-github = { path = "../jevrev-github" }
 ignore.workspace = true
 indexmap.workspace = true
+jiff.workspace = true
 minijinja.workspace = true
 nutype.workspace = true
 octocrab.workspace = true
@@ -28,7 +34,12 @@ regex.workspace = true
 reqwest.workspace = true
 reqwest-middleware.workspace = true
 reqwest-retry.workspace = true
+rig-agent.workspace = true
+rig-core.workspace = true
+rig-reqwest.workspace = true
 rustls.workspace = true
+schemars.workspace = true
+tempfile.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde-saphyr.workspace = true
@@ -43,8 +54,10 @@ tree-sitter-bash.workspace = true
 tree-sitter-python.workspace = true
 tree-sitter-rust.workspace = true
 url.workspace = true
-validator.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 http.workspace = true
+rig-agent = { workspace = true, features = ["test-utils"] }
+rig-core = { workspace = true, features = ["test-utils"] }
 tempfile.workspace = true

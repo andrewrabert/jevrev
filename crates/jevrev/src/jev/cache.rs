@@ -67,20 +67,21 @@ impl<'a> CacheKey<'a> {
 impl Cache {
     pub fn open(file: &CacheFile) -> Result<Cache, Error> {
         let path = file.path();
-        let open = || -> Result<Database, Error> {
+        let open = || -> Result<Cache, Error> {
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            let mut builder = Database::builder();
-            builder.set_concurrency_mode(ConcurrencyMode::MultiWriter);
-            let db = builder.create(path)?;
-            match db.begin_read()?.open_table(ANSWERS) {
-                Ok(_) | Err(redb::TableError::TableDoesNotExist(_)) => {}
-                Err(e) => return Err(e.into()),
-            }
-            Ok(db)
+            Cache::over(Arc::new(database(path)?))
         };
-        let db = Arc::new(open().with_context(|| format!("{}", path.display()))?);
+        open().with_context(|| format!("{}", path.display()))
+    }
+
+    /// The cache kept in `db`, a database opened with [`database`], which may hold other tables.
+    pub(crate) fn over(db: Arc<Database>) -> Result<Cache, Error> {
+        match db.begin_read()?.open_table(ANSWERS) {
+            Ok(_) | Err(redb::TableError::TableDoesNotExist(_)) => {}
+            Err(e) => return Err(e.into()),
+        }
         let (queue, received) = std::sync::mpsc::channel();
         let thread = {
             let db = Arc::clone(&db);
@@ -112,30 +113,30 @@ impl Cache {
         let Some(stored) = stored else {
             return Ok(None);
         };
-        let probabilities = match postcard::from_bytes::<Vec<Probability>>(&stored) {
-            Ok(probabilities) => probabilities,
-            Err(e) => {
-                tracing::debug!("cached answers ignored: {e:#}");
-                return Ok(None);
-            }
-        };
+        let probabilities = postcard::from_bytes::<Vec<Probability>>(&stored)
+            .context("the cache read: a cached answer does not decode")?;
         NoulAnswers::from_cached(probabilities, key.questions)
             .map(Some)
             .context("the cache read")
     }
 
-    pub(crate) fn put(&self, key: &CacheKey<'_>, answers: &NoulAnswers) {
+    /// Fails once the writer has stopped after a failed write; [`Cache::finish`] returns that
+    /// write's error.
+    pub(crate) fn put(&self, key: &CacheKey<'_>, answers: &NoulAnswers) -> Result<(), Error> {
         let entry = Entry {
             key: key.hash,
-            answers: postcard::to_stdvec(&answers.probabilities()).expect("probabilities encode"),
+            answers: postcard::to_stdvec(&answers.probabilities()).context("the cache write")?,
         };
         let writer = self
             .writer
             .lock()
-            .expect("the cache writer lock is not poisoned");
-        if let Some(writer) = writer.as_ref() {
-            let _ = writer.queue.send(entry);
-        }
+            .map_err(|_| anyhow!("the cache writer lock is poisoned"))?;
+        let Some(writer) = writer.as_ref() else {
+            bail!("the cache write: the cache is finished");
+        };
+        writer.queue.send(entry).map_err(|_| {
+            anyhow!("the cache write: the writer stopped; finishing the cache gives why")
+        })
     }
 
     pub fn finish(&self) -> Result<(), Error> {
@@ -153,6 +154,12 @@ impl Cache {
             .map_err(|_| anyhow!("the cache writer panicked"))?
             .context("the cache write")
     }
+}
+
+pub(crate) fn database(path: &Path) -> Result<Database, redb::DatabaseError> {
+    let mut builder = Database::builder();
+    builder.set_concurrency_mode(ConcurrencyMode::MultiWriter);
+    builder.create(path)
 }
 
 fn write(db: &Database, received: &Receiver<Entry>) -> Result<(), Error> {

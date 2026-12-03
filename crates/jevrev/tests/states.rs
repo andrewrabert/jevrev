@@ -8,7 +8,7 @@ use jevrev::languages;
 use jevrev::lines::LineRange;
 use jevrev::non_empty::NonEmpty;
 use jevrev::rules::Language;
-use jevrev::scan::{Changes, ScanScope, scan};
+use jevrev::scan::{Changes, ScanScope, parse_rule_files, read_rule_files, scan};
 use jevrev::source_path::SourcePath;
 use jevrev::state::State;
 
@@ -192,14 +192,11 @@ async fn changes_split_into_the_captured_states() {
         include: Vec::new(),
         exclude: Vec::new(),
     };
-    let scanned = scan(
-        &[rules.path().to_path_buf()],
-        &files,
-        &scope,
-        Some(&changes),
-    )
-    .await
-    .unwrap();
+    let rule_sets =
+        parse_rule_files(&read_rule_files(&[rules.path().to_path_buf()]).unwrap()).unwrap();
+    let scanned = scan(&rule_sets, &files, &scope, Some(&changes))
+        .await
+        .unwrap();
     let found = serde_json::Value::Array(scanned.states.iter().map(record).collect());
     assert_eq!(found, expected);
 }

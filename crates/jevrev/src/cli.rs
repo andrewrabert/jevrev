@@ -1,5 +1,5 @@
 use anyhow::{Context, anyhow, bail};
-use std::collections::HashMap;
+use std::ffi::OsString;
 use std::io::Write;
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
@@ -13,26 +13,29 @@ use jevrev_github::credentials::Token;
 use jevrev_github::pull_request::GithubPullRequest;
 use jevrev_github::repo::{GithubHost, GithubRepo, GithubRepoName};
 
-use crate::diff::Diff;
 use crate::disk::{Disk, IgnoreFiles};
-use crate::files;
+use crate::files::{self, ReadTextError};
 use crate::git_files::{self, GitFiles};
 use crate::github_fetch as fetch;
+use crate::gitignore::Spec;
 use crate::jev::{
     self,
     api::{ApiKey, BaseUrl, Model, Timeout},
     cache::{Cache, CacheFile},
 };
-use crate::pr_review;
+use crate::rules::RuleSet;
 use crate::scan::{self, Changes, Concurrency, ScanError, ScanScope};
-use crate::source_path::SourcePath;
-use crate::store::{
-    self, Finding, GithubSelection, Judgment, LocalSelection, Review, Source, Stored, Verdict,
+use crate::session::{
+    GitRequest, GitSource, GithubRequest, GithubSelection, Header, LocalSelection, Request,
+    Resolved, Review, SavedSource, Session, SessionId, Sessions, Source, Verdict, Verification,
 };
+use crate::source_path::SourcePath;
+use crate::templates::Templates;
+use crate::verify::{self, Verifier};
 use crate::{Error, output};
 use jevrev_git::{
     DiffBase, DiffRange, GitDiff, GitDiffSpec, GitDiffToDisk, GitObjectId, GitRepo, GitRev,
-    GitRevision, Pack, PackedCommits, ResolvedDiff, WorkingTreePack,
+    GitRevision, Pack, PackedCommits, RepoPath, ResolvedDiff, WorkingTreePack,
 };
 
 const EXIT_CLEAN: u8 = 0;
@@ -49,16 +52,18 @@ const CONCURRENCY: &str = "JEVREV_CONCURRENCY";
 const CACHE: &str = "JEVREV_CACHE";
 const GITHUB_HOST: &str = "GITHUB_HOST";
 const GITHUB_TOKEN: &str = "GITHUB_TOKEN";
+const VERIFY_MODEL: &str = "JEVREV_VERIFY_MODEL";
 
 fn after_help() -> String {
     format!(
         "\
-REVIEW FLOW:
-  1. Scan into a new review file       jevrev -r FILE scan|scan-git|scan-github ...
-  2. List findings without a verdict   jevrev -r FILE pending
-  3. Confirm or reject each finding    jevrev -r FILE confirm|reject INDEX REASON
-  4. Print the review                  jevrev -r FILE show
-     or post it on the pull request    jevrev -r FILE submit-github
+SESSIONS:
+  Every scan starts a session, and prints its id on stderr, before it does anything else.
+  The session, a file in jevrev's data directory such as ~/.local/share/jevrev/sessions,
+  keeps the rule sets, the scanned commits, each jev answer and each verdict as it arrives,
+  so a scan that fails or is stopped goes on where it stopped with
+    jevrev resume --session ID
+  jevrev sessions lists the sessions, and jevrev show --session ID prints one's findings.
 
 Run `jevrev COMMAND --help` for each command's options.
 
@@ -68,50 +73,20 @@ ENVIRONMENT:
   wins over the file. A missing, unreadable or malformed file is an error.
 
 EXIT STATUS:
-  0  No findings, or --exit-zero
-  1  Findings
+  0  No confirmed findings, or --exit-zero
+  1  Confirmed findings
   2  Any error"
     )
 }
-
-const PENDING_FIELDS: &str = "\
-FIELDS OF EACH --format json LINE:
-  index        the finding's INDEX for confirm and reject, from 1
-  file         the finding's file, relative to the scanned source
-  start, end   the finding's first and last lines
-  rule         the rule's id: its rule set's file name and its position in it, from 1,
-               such as text.yaml#1
-  probability  how likely jev judges the rule broken, 0 to 1
-  flags        what the rule flags, as its rule set states it
-  violation    the rule's examples of what breaks it
-  accepted     the rule's examples of what keeps it
-  state        what jev was given of the file: \"file\", the whole file; \"hunk\", one
-               hunk of a change; \"hunks\", all of a file's changed hunks; or
-               \"language\", one range of the file that a language yields";
-
-const JUDGE_NOTES: &str = "\
-A finding's verdict cannot be changed. A command holds the review file's lock while it
-runs, and any other command on the file fails at once, so run confirm and reject one at
-a time.";
-
-const SUBMIT_NOTES: &str = "\
-Findings in files the pull request changes become comments on their lines; the others
-are listed in the review's body. The review requests changes, except on a pull request
-by the token's own user, where it is a comment. With no confirmed findings, it posts
-nothing. It fails when the review is not of a pull request, such as one of a --rev or
---diff scan.";
 
 #[derive(Debug, clap::Parser)]
 #[command(
     name = crate::APP_NAME,
     version = crate::APP_VERSION,
-    about = "Run jev over a directory or a GitHub pull request and print its findings, confirm or reject each of them, and print the review or post it on the pull request. Exits 0 with no findings, 1 with findings, and 2 on any error.",
+    about = "Run jev over a directory, a git repository or a GitHub pull request, have a model confirm or reject each of its findings, and print the confirmed ones. Exits 0 with no confirmed findings, 1 with confirmed findings, and 2 on any error.",
     after_help = after_help()
 )]
 struct Cli {
-    /// redb file holding one review: its source, the version of it scanned, and its findings, with their verdicts in a table of their own; a scan given it creates FILE, which must not exist (checked before any request), and leaves no FILE it created when the scan or its save fails; every other command requires it
-    #[arg(short, long, value_name = "FILE")]
-    review: Option<PathBuf>,
     #[arg(long, value_name = "PATH", global = true, help = format!("Dotenv file of the variables the flags read [env: {ENV_FILE}]"))]
     env_file: Option<PathBuf>,
     /// Least severe level of the log written to stderr
@@ -123,9 +98,9 @@ struct Cli {
 
 #[derive(Debug, clap::Subcommand)]
 enum Command {
-    /// Run jev over a file, or a directory's files, on disk, whether or not it is in a git repository; print its findings and summary, and save them to a new review file given --review
+    /// Scan a file or directory on disk, in a git repository or not, and print the confirmed findings
     Scan {
-        /// File or directory to scan; in a directory only regular files are scanned, symlinks not followed; findings are relative to the directory, or the file's own; a file is scanned even when an ignore file matches it
+        /// File or directory to scan. A directory's regular files are scanned, and symlinks are not followed. Findings are relative to the directory, or to a file's parent directory. A file given here is scanned even when an ignore file matches it
         #[arg(value_name = "PATH")]
         path: PathBuf,
         /// Leave out every entry .ignore files match, and inside a git repository every entry its .gitignore files, .git/info/exclude or the global excludes file match [default]; the last of --ignore and --no-ignore wins
@@ -137,12 +112,12 @@ enum Command {
         #[command(flatten)]
         scan: ScanArgs,
     },
-    /// Run jev over a git directory at a revision, or over a diff; print its findings and summary, and save them to a new review file given --review
+    /// Scan a git repository at a revision, or a diff, and print the confirmed findings
     #[command(
         group(clap::ArgGroup::new("selection").required(true).multiple(false).args(["rev", "diff"]))
     )]
     ScanGit {
-        /// Find the git repository from DIR, as git does from its working directory, instead of from the current directory; the whole repository is scanned either way, and findings are relative to its top; narrow the scan with --include and --exclude
+        /// Find the git repository from DIR instead of the current directory, as git does. The whole repository is scanned, and findings are relative to its top; narrow the scan with --include and --exclude
         #[arg(long, value_name = "DIR")]
         repository: Option<PathBuf>,
         /// Scan the files at REV; conflicts with --diff; one of the two is required
@@ -151,12 +126,13 @@ enum Command {
         /// Scan a diff, in git diff's syntax: REV, the changes from REV to the files on disk; A..B, from A to B; A...B, from merge-base(A, B) to B; an empty side of A..B or A...B is HEAD
         #[arg(long, value_name = "DIFF", value_parser = GitDiffSpec::parse)]
         diff: Option<GitDiffSpec>,
-        /// Also write the tree the scan reviews into OUT, a directory that must be empty or not exist yet, which is created: every file, symlink and directory, as a checkout but not a git repository; written before jev is asked anything
+        /// Also write the scanned tree into OUT before jev is asked anything: every file, symlink and directory, as a checkout without .git. OUT must be empty or not exist
         #[arg(long, value_name = "OUT")]
         checkout: Option<PathBuf>,
         #[command(flatten)]
         scan: ScanArgs,
     },
+    /// Scan a GitHub repository at a revision, a diff or a pull request, and print the confirmed findings
     #[command(
         group(clap::ArgGroup::new("selection").multiple(false).args(["rev", "diff", "pr"]))
     )]
@@ -177,56 +153,53 @@ enum Command {
         /// Scan pull request N's changes; conflicts with --rev and --diff
         #[arg(long, value_name = "N", value_parser = parse_positive)]
         pr: Option<NonZeroU64>,
-        /// Also write the tree the scan reviews into OUT, a directory that must be empty or not exist yet, which is created: every file, symlink and directory, as a checkout but not a git repository; written before jev is asked anything
+        /// Also write the scanned tree into OUT before jev is asked anything: every file, symlink and directory, as a checkout without .git. OUT must be empty or not exist
         #[arg(long, value_name = "OUT")]
         checkout: Option<PathBuf>,
         #[command(flatten)]
         scan: ScanArgs,
     },
-    /// Print the findings without a verdict
-    #[command(after_help = PENDING_FIELDS)]
-    Pending {
-        /// Print a listing, or each finding as a line of JSON [default: text]
-        #[arg(long, value_enum, default_value_t = PendingFormat::Text, hide_default_value = true)]
-        format: PendingFormat,
-        /// Print nothing when no finding is pending
-        #[arg(short, long)]
-        quiet: bool,
+    /// Continue a session where it stopped, with its saved rule sets, source, jev model and patterns, and print the confirmed findings. The judging model is chosen afresh, as for a scan
+    Resume {
+        #[arg(long, value_name = "ID", value_parser = OsStringValueParser::new().try_map(SessionId::try_new), help = "The session's id")]
+        session: SessionId,
+        #[arg(long, value_parser = OsStringValueParser::new().try_map(Token::try_new), help = format!("GitHub token, needed only while a scan-github session has not fetched its commits [env: {GITHUB_TOKEN}]"))]
+        github_token: Option<Token>,
+        #[command(flatten)]
+        run: RunArgs,
     },
-    /// Confirm one finding without a verdict
-    #[command(after_help = JUDGE_NOTES)]
-    Confirm {
-        /// Index of the finding in the scan's findings, from 1
-        #[arg(value_name = "INDEX", value_parser = parse_positive)]
-        index: NonZeroU64,
-        /// One sentence on how the lines match the violation
-        #[arg(value_name = "REASON")]
-        reason: String,
-    },
-    /// Reject one finding without a verdict
-    #[command(after_help = JUDGE_NOTES)]
-    Reject {
-        /// Index of the finding in the scan's findings, from 1
-        #[arg(value_name = "INDEX", value_parser = parse_positive)]
-        index: NonZeroU64,
-        /// One sentence on why the lines do not break the rule
-        #[arg(value_name = "REASON")]
-        reason: String,
-    },
-    /// Print the review once every finding has a verdict; fails while any finding has none
+    /// List the sessions, oldest first: each one's id, start, stage and command
+    Sessions,
+    /// Print a session's findings, as a scan does; a session still being judged shows the verdicts given so far
     Show {
-        /// Print the review as JSON, or as markdown of its confirmed findings [default: json]
-        #[arg(long, value_enum, default_value_t = Format::Json, hide_default_value = true)]
+        #[arg(long, value_name = "ID", value_parser = OsStringValueParser::new().try_map(SessionId::try_new), help = "The session's id")]
+        session: SessionId,
+        /// Print the confirmed findings as a listing, the whole review as JSON, or the confirmed findings as markdown [default: text]
+        #[arg(long, value_enum, default_value_t = Format::Text, hide_default_value = true)]
         format: Format,
     },
-    /// Submit the confirmed findings as a review on the GitHub pull request and print its URL, once every finding has a verdict; fails while any finding has none
-    #[command(after_help = SUBMIT_NOTES)]
-    SubmitGithub {
-        #[arg(long, value_parser = OsStringValueParser::new().try_map(Token::try_new), help = format!("GitHub token [env: {GITHUB_TOKEN}]"))]
-        github_token: Option<Token>,
+    /// Manage the ChatGPT sign-in, kept in jevrev's directory of the user's configuration directory, such as ~/.config/jevrev/auth
+    Auth {
+        #[command(subcommand)]
+        action: AuthAction,
     },
 }
 
+#[derive(Debug, clap::Subcommand)]
+enum AuthAction {
+    /// Sign in to ChatGPT, in the browser when one can be opened here, else with a device code; the sign-in is refreshed as it is used
+    Login {
+        /// Sign in with a device code, entered at a URL on any device, even when a browser could be opened here
+        #[arg(long)]
+        device_code: bool,
+    },
+    /// Sign out of ChatGPT, revoking the sign-in and deleting it
+    Logout,
+    /// Show whether ChatGPT is signed in, and whether an access token in the environment is used instead
+    List,
+}
+
+/// What a session is started with.
 #[derive(Debug, clap::Args)]
 struct ScanArgs {
     #[arg(
@@ -236,92 +209,140 @@ struct ScanArgs {
         help = format!("Directory of rule sets jev-scan reviews against; repeat for more directories; replaces {RULES}, a list of directories in the system's path-list syntax [env: {RULES}]")
     )]
     rules: Vec<PathBuf>,
-    #[arg(long, value_parser = OsStringValueParser::new().try_map(ApiKey::try_new), help = format!("TypeSafe API key [env: {API_KEY}]"))]
-    api_key: Option<ApiKey>,
-    #[arg(long, value_parser = OsStringValueParser::new().try_map(BaseUrl::try_new), help = format!("TypeSafe API base URL, an absolute URL [default: https://api.typesafe.ai] [env: {BASE_URL}]"))]
-    base_url: Option<BaseUrl>,
     #[arg(long, value_parser = OsStringValueParser::new().try_map(Model::try_new), help = format!("Jev model to ask [default: jev-latest] [env: {MODEL}]"))]
     model: Option<Model>,
-    #[arg(long, value_parser = OsStringValueParser::new().try_map(Timeout::try_new), help = format!("Seconds each connection and read to the TypeSafe API may take; inf for no limit [default: 90] [env: {TIMEOUT}]"))]
-    timeout: Option<Timeout>,
-    #[arg(short, long, value_name = "N", value_parser = OsStringValueParser::new().try_map(Concurrency::try_new), help = format!("Most jev requests in flight at once [default: {}] [env: {CONCURRENCY}]", Concurrency::default()))]
-    concurrency: Option<Concurrency>,
-    #[arg(long, value_name = "FILE", value_parser = OsStringValueParser::new().try_map(CacheFile::try_new), help = format!("Database file of the jev response cache, created as needed; without it, nothing is cached [env: {CACHE}]"))]
-    cache: Option<CacheFile>,
     /// Scan only files PATTERN matches, in gitignore syntax relative to the source; repeat for more patterns, any of which may match
     #[arg(short = 'i', long, value_name = "PATTERN", action = clap::ArgAction::Append)]
     include: Vec<String>,
     /// Leave out files PATTERN matches, in gitignore syntax relative to the source; repeat for more patterns; wins over --include
     #[arg(short = 'e', long, value_name = "PATTERN", action = clap::ArgAction::Append)]
     exclude: Vec<String>,
-    /// Exit 0 even when the scan has findings
+    #[command(flatten)]
+    run: RunArgs,
+}
+
+/// How a session is run, whether started or resumed.
+#[derive(Debug, clap::Args)]
+struct RunArgs {
+    #[arg(long, value_parser = OsStringValueParser::new().try_map(ApiKey::try_new), help = format!("TypeSafe API key [env: {API_KEY}]"))]
+    api_key: Option<ApiKey>,
+    #[arg(long, value_parser = OsStringValueParser::new().try_map(BaseUrl::try_new), help = format!("TypeSafe API base URL, an absolute URL [default: https://api.typesafe.ai] [env: {BASE_URL}]"))]
+    base_url: Option<BaseUrl>,
+    #[arg(long, value_parser = OsStringValueParser::new().try_map(Timeout::try_new), help = format!("Seconds each connection and read to the TypeSafe API may take; inf for no limit [default: 90] [env: {TIMEOUT}]"))]
+    timeout: Option<Timeout>,
+    #[arg(short, long, value_name = "N", value_parser = OsStringValueParser::new().try_map(Concurrency::try_new), help = format!("Most jev requests in flight at once [default: {}] [env: {CONCURRENCY}]", Concurrency::default()))]
+    concurrency: Option<Concurrency>,
+    #[arg(long, value_name = "FILE", value_parser = OsStringValueParser::new().try_map(CacheFile::try_new), help = format!("Database file of a jev response cache shared by every session, created as needed; each session keeps its own answers regardless [env: {CACHE}]"))]
+    cache: Option<CacheFile>,
+    /// Exit 0 even when findings are confirmed
     #[arg(long)]
     exit_zero: bool,
     /// Print the findings and nothing else
     #[arg(short, long)]
     quiet: bool,
+    /// Print the confirmed findings as a listing, the whole review as JSON, or the confirmed findings as markdown [default: text]
+    #[arg(long, value_enum, default_value_t = Format::Text, hide_default_value = true)]
+    format: Format,
+    #[command(flatten)]
+    verify: VerifyArgs,
 }
 
-struct Scan<'a> {
-    review: Option<&'a Path>,
-    rules: Vec<PathBuf>,
-    client: jev::api::Client,
+#[derive(Debug, clap::Args)]
+struct VerifyArgs {
+    #[arg(long, value_name = "VENDOR/MODEL", value_parser = OsStringValueParser::new().try_map(verify::ModelReference::try_new), help = format!("Model that judges the findings, as rig names it, such as anthropic/claude-opus-5-5, openai/gpt-5, llamacpp/qwen3 or chatgpt/gpt-6.2-sol; its key and base URL are read from its vendor's own variables, such as ANTHROPIC_API_KEY and OPENAI_BASE_URL, and chatgpt's from the sign-in of auth login when CHATGPT_ACCESS_TOKEN is unset [env: {VERIFY_MODEL}]"))]
+    verify_model: Option<verify::ModelReference>,
+}
+
+/// How a session runs, resolved from its flags and the environment.
+struct Run {
+    api_key: Option<ApiKey>,
+    base_url: BaseUrl,
+    timeout: Timeout,
     concurrency: Concurrency,
-    include: Vec<String>,
-    exclude: Vec<String>,
+    cache: Option<CacheFile>,
     exit_zero: bool,
     quiet: bool,
+    format: Format,
 }
 
-impl ScanArgs {
-    fn resolve<'a>(
-        self,
-        review: Option<&'a Path>,
-        environment: &Environment,
-    ) -> Result<Scan<'a>, Error> {
-        ensure_new_review(review)?;
-        let rules: Vec<PathBuf> = if self.rules.is_empty() {
-            environment.rules.clone().unwrap_or_default()
-        } else {
-            self.rules
-        }
-        .into_iter()
-        .filter(|path| !path.as_os_str().is_empty())
-        .collect();
-        if rules.is_empty() {
-            bail!("Give --rules or set {RULES}.");
-        }
-        let client = jev::api::Client::new(
-            self.api_key
-                .or_else(|| environment.api_key.clone())
-                .ok_or_else(|| anyhow!("Give --api-key or set {API_KEY}."))?,
-            &self
+impl RunArgs {
+    fn resolve(&self, environment: &Environment) -> Run {
+        Run {
+            api_key: self.api_key.clone().or_else(|| environment.api_key.clone()),
+            base_url: self
                 .base_url
+                .clone()
                 .or_else(|| environment.base_url.clone())
                 .unwrap_or_default(),
-            self.model
-                .or_else(|| environment.model.clone())
-                .unwrap_or_default(),
-            self.timeout.or(environment.timeout).unwrap_or_default(),
-            self.cache
-                .or_else(|| environment.cache.clone())
-                .map(|file| Cache::open(&file))
-                .transpose()?,
-        )?;
-        Ok(Scan {
-            review,
-            rules,
-            client,
+            timeout: self.timeout.or(environment.timeout).unwrap_or_default(),
             concurrency: self
                 .concurrency
                 .or(environment.concurrency)
                 .unwrap_or_default(),
-            include: self.include,
-            exclude: self.exclude,
+            cache: self.cache.clone().or_else(|| environment.cache.clone()),
             exit_zero: self.exit_zero,
             quiet: self.quiet,
-        })
+            format: self.format,
+        }
     }
+}
+
+impl Run {
+    /// The jev client of `session`: its answers are kept in the session, and in the --cache.
+    fn jev_client(&self, session: &Session, model: &str) -> Result<jev::api::Client, Error> {
+        let api_key = self
+            .api_key
+            .clone()
+            .ok_or_else(|| anyhow!("Give --api-key or set {API_KEY}."))?;
+        let mut caches = vec![session.cache()?];
+        if let Some(file) = &self.cache {
+            caches.push(Cache::open(file)?);
+        }
+        jev::api::Client::new(
+            api_key,
+            &self.base_url,
+            Model::try_new(model)?,
+            self.timeout,
+            caches,
+        )
+    }
+}
+
+impl VerifyArgs {
+    fn verifier(&self, environment: &Environment) -> Result<(Verification, Verifier), Error> {
+        let reference = self
+            .verify_model
+            .as_ref()
+            .or(environment.verify_model.as_ref())
+            .ok_or_else(|| anyhow!("Give --verify-model or set {VERIFY_MODEL}."))?;
+        let verifier = Verifier::connect(reference, &verify::Credentials::in_config_dir()?)?;
+        let verification = Verification {
+            model: reference.to_string(),
+        };
+        Ok((verification, verifier))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum Format {
+    Text,
+    Json,
+    Md,
+}
+
+fn parse_positive(value: &str) -> Result<NonZeroU64, String> {
+    let number: u64 = value
+        .parse()
+        .map_err(|e: std::num::ParseIntError| e.to_string())?;
+    NonZeroU64::new(number).ok_or_else(|| format!("{value} is not positive"))
+}
+
+fn shown(path: &Path) -> String {
+    path.display().to_string()
+}
+
+fn absolute(path: &Path) -> Result<PathBuf, Error> {
+    std::path::absolute(path).with_context(|| shown(path))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -345,65 +366,6 @@ impl From<LogLevel> for tracing::Level {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
-enum PendingFormat {
-    Text,
-    Json,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
-enum Format {
-    Json,
-    Md,
-}
-
-fn parse_positive(value: &str) -> Result<NonZeroU64, String> {
-    let number: u64 = value
-        .parse()
-        .map_err(|e: std::num::ParseIntError| e.to_string())?;
-    NonZeroU64::new(number).ok_or_else(|| format!("{value} is not positive"))
-}
-
-fn shown(path: &Path) -> String {
-    path.display().to_string()
-}
-
-fn review_path<'a>(file: Option<&'a Path>, command: &str) -> Result<&'a Path, Error> {
-    file.ok_or_else(|| anyhow!("{command}: give --review"))
-}
-
-fn with_review<T>(
-    path: &Path,
-    run: impl FnOnce(&store::Store, Review) -> Result<T, Error>,
-) -> Result<T, Error> {
-    if !path.is_file() {
-        bail!("{}: no such review file", shown(path));
-    }
-    store::open(path, |store| match store.load()? {
-        Stored::Empty => Err(anyhow!("The review file holds no review.")),
-        Stored::Review(review) => run(store, review),
-    })
-}
-
-fn judged_review(file: Option<&Path>, command: &str) -> Result<Review, Error> {
-    let review = with_review(review_path(file, command)?, |_, review| Ok(review))?;
-    ensure_judged(&review)?;
-    Ok(review)
-}
-
-fn ensure_judged(review: &Review) -> Result<(), Error> {
-    let unjudged: Vec<String> = review
-        .findings
-        .iter()
-        .filter(|f| f.judgment.is_none())
-        .map(|f| f.index.to_string())
-        .collect();
-    if !unjudged.is_empty() {
-        bail!("Findings without a verdict: {}", unjudged.join(", "));
-    }
-    Ok(())
-}
-
 /// The variables jevrev reads; one the process environment sets wins over the env file's.
 struct Environment {
     rules: Option<Vec<PathBuf>>,
@@ -415,90 +377,40 @@ struct Environment {
     cache: Option<CacheFile>,
     github_host: Option<GithubHost>,
     github_token: Option<Token>,
+    verify_model: Option<verify::ModelReference>,
 }
 
 impl Environment {
-    /// The env file is `env_file`, else the one ENV_FILE names, if either is set.
+    /// Loads the env file into the process environment without overriding variables already
+    /// set, so rig reads the model keys and base URLs it holds.
     fn read(env_file: Option<&Path>) -> Result<Environment, Error> {
         let named = std::env::var_os(ENV_FILE).map(PathBuf::from);
-        let mut file: HashMap<String, String> = HashMap::new();
         if let Some(path) = env_file.or(named.as_deref()) {
-            let mut read = || -> Result<(), dotenvy::Error> {
-                for variable in dotenvy::from_path_iter(path)? {
-                    let (name, value) = variable?;
-                    file.insert(name, value);
-                }
-                Ok(())
-            };
-            read().with_context(|| shown(path))?;
+            dotenvy::from_path(path).with_context(|| shown(path))?;
         }
         Ok(Environment {
-            rules: match std::env::var_os(RULES) {
-                Some(value) => Some(std::env::split_paths(&value).collect()),
-                None => file
-                    .get(RULES)
-                    .map(|value| std::env::split_paths(value).collect()),
-            },
-            api_key: match std::env::var_os(API_KEY) {
-                Some(value) => Some(ApiKey::try_new(value)),
-                None => file.remove(API_KEY).map(ApiKey::try_new),
-            }
-            .transpose()
-            .context(API_KEY)?,
-            base_url: match std::env::var_os(BASE_URL) {
-                Some(value) => Some(BaseUrl::try_new(value)),
-                None => file.remove(BASE_URL).map(BaseUrl::try_new),
-            }
-            .transpose()
-            .context(BASE_URL)?,
-            model: match std::env::var_os(MODEL) {
-                Some(value) => Some(Model::try_new(value)),
-                None => file.remove(MODEL).map(Model::try_new),
-            }
-            .transpose()
-            .context(MODEL)?,
-            timeout: match std::env::var_os(TIMEOUT) {
-                Some(value) => Some(Timeout::try_new(value)),
-                None => file.remove(TIMEOUT).map(Timeout::try_new),
-            }
-            .transpose()
-            .context(TIMEOUT)?,
-            concurrency: match std::env::var_os(CONCURRENCY) {
-                Some(value) => Some(Concurrency::try_new(value)),
-                None => file.remove(CONCURRENCY).map(Concurrency::try_new),
-            }
-            .transpose()
-            .context(CONCURRENCY)?,
-            cache: match std::env::var_os(CACHE) {
-                Some(value) => Some(CacheFile::try_new(value)),
-                None => file.remove(CACHE).map(CacheFile::try_new),
-            }
-            .transpose()
-            .context(CACHE)?,
-            github_host: match std::env::var_os(GITHUB_HOST) {
-                Some(value) => Some(GithubHost::try_new(value)),
-                None => file.remove(GITHUB_HOST).map(GithubHost::try_new),
-            }
-            .transpose()
-            .context(GITHUB_HOST)?,
-            github_token: match std::env::var_os(GITHUB_TOKEN) {
-                Some(value) => Some(Token::try_new(value)),
-                None => file.remove(GITHUB_TOKEN).map(Token::try_new),
-            }
-            .transpose()
-            .context(GITHUB_TOKEN)?,
+            rules: std::env::var_os(RULES).map(|value| std::env::split_paths(&value).collect()),
+            api_key: variable(API_KEY, ApiKey::try_new)?,
+            base_url: variable(BASE_URL, BaseUrl::try_new)?,
+            model: variable(MODEL, Model::try_new)?,
+            timeout: variable(TIMEOUT, Timeout::try_new)?,
+            concurrency: variable(CONCURRENCY, Concurrency::try_new)?,
+            cache: variable(CACHE, CacheFile::try_new)?,
+            github_host: variable(GITHUB_HOST, GithubHost::try_new)?,
+            github_token: variable(GITHUB_TOKEN, Token::try_new)?,
+            verify_model: variable(VERIFY_MODEL, verify::ModelReference::try_new)?,
         })
     }
 }
 
-/// A scan's review file must not exist yet, checked before any request.
-fn ensure_new_review(file: Option<&Path>) -> Result<(), Error> {
-    if let Some(file) = file
-        && (file.exists() || std::fs::symlink_metadata(file).is_ok())
-    {
-        bail!("{} already exists", shown(file));
-    }
-    Ok(())
+fn variable<T, E: Into<Error>>(
+    name: &str,
+    parse: impl FnOnce(OsString) -> Result<T, E>,
+) -> Result<Option<T>, Error> {
+    std::env::var_os(name)
+        .map(|value| parse(value).map_err(Into::into))
+        .transpose()
+        .context(name.to_string())
 }
 
 fn utf8_root(path: &Path, root: &Path) -> Result<String, Error> {
@@ -507,113 +419,254 @@ fn utf8_root(path: &Path, root: &Path) -> Result<String, Error> {
         .ok_or_else(|| anyhow!("{}: the path is not valid UTF-8", shown(path)))
 }
 
-async fn run_jev_scan(
-    scan: &Scan<'_>,
-    files: &impl files::Source,
-    scope: &ScanScope,
-    changes: Option<&Changes>,
-    name: &str,
-) -> Result<(Vec<scan::Finding>, String), Error> {
-    let run = async {
-        let scanned = scan::scan(&scan.rules, files, scope, changes).await?;
-        let reviewed = scan::review(&scanned, &scan.client, scan.concurrency).await?;
-        Ok::<_, ScanError>((scanned, reviewed))
-    };
-    let (scanned, reviewed) = match run.await {
-        Err(ScanError::Jev(text)) => bail!("jev-scan: {text}"),
-        Err(ScanError::Source(error)) => return Err(error),
-        Ok(done) => done,
-    };
-    scan.client.finish()?;
-    if !reviewed.failures.is_empty() {
-        bail!(
-            "jev-scan: {} jev requests failed:\n{}",
-            reviewed.failures.len(),
-            reviewed.failures.join("\n")
-        );
+/// The files a session scans: on disk, or in commits held in memory.
+enum ScannedFiles {
+    Disk(Disk),
+    Git(GitFiles),
+}
+
+impl files::Source for ScannedFiles {
+    fn paths(&self) -> Box<dyn Iterator<Item = Result<SourcePath, Error>> + '_> {
+        match self {
+            ScannedFiles::Disk(disk) => disk.paths(),
+            ScannedFiles::Git(git) => git.paths(),
+        }
     }
-    let summary = format!(
-        "{} states reviewed in {name}, {} findings, {} failures",
-        scanned.states.len(),
-        reviewed.findings.len(),
-        reviewed.failures.len()
-    );
-    Ok((reviewed.findings, summary))
+
+    fn exists(&self, specs: &[Spec]) -> Result<bool, Error> {
+        match self {
+            ScannedFiles::Disk(disk) => disk.exists(specs),
+            ScannedFiles::Git(git) => git.exists(specs),
+        }
+    }
+
+    async fn read_text(&self, path: &SourcePath) -> Result<String, ReadTextError> {
+        match self {
+            ScannedFiles::Disk(disk) => disk.read_text(path).await,
+            ScannedFiles::Git(git) => git.read_text(path).await,
+        }
+    }
 }
 
-fn save_new(path: &Path, review: &Review, pack: Option<&[u8]>) -> Result<(), Error> {
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .map_err(|e| match e.kind() {
-            std::io::ErrorKind::AlreadyExists => {
-                anyhow!("{} already exists", shown(path))
-            }
-            _ => anyhow!("{}: {e}", shown(path)),
-        })?;
-    let saved = store::open(path, |store| {
-        store.save(review)?;
-        pack.map_or(Ok(()), |pack| store.save_pack(pack))
-    });
-    saved.map_err(|error| match std::fs::remove_file(path) {
-        Ok(()) => error,
-        Err(e) => error.context(format!(
-            "the save failed, and removing the partial {} failed too: {e}",
-            shown(path)
-        )),
-    })
+fn scan_error(error: ScanError) -> Error {
+    match error {
+        ScanError::Jev(text) => anyhow!("jev-scan: {text}"),
+        ScanError::Source(error) => error,
+    }
 }
 
-async fn scan_and_save(
-    scan: Scan<'_>,
-    source: Source,
-    files: &impl files::Source,
-    changes: Option<&Changes>,
-    pack: Option<&[u8]>,
-    name: &str,
+/// Starts a session of `request` and runs it.
+async fn start(
+    scan: ScanArgs,
+    request: Request,
+    checkout: Option<&Path>,
+    github_token: Option<&Token>,
+    environment: &Environment,
 ) -> Result<u8, Error> {
-    let scope = ScanScope {
-        include: scan.include.clone(),
-        exclude: scan.exclude.clone(),
-    };
-    let (found, summary) = run_jev_scan(&scan, files, &scope, changes, name).await?;
-    let review = Review {
-        source,
+    let rules: Vec<PathBuf> = if scan.rules.is_empty() {
+        environment.rules.clone().unwrap_or_default()
+    } else {
+        scan.rules
+    }
+    .into_iter()
+    .filter(|path| !path.as_os_str().is_empty())
+    .map(|path| std::path::absolute(&path).with_context(|| shown(&path)))
+    .collect::<Result<_, _>>()?;
+    if rules.is_empty() {
+        bail!("Give --rules or set {RULES}.");
+    }
+    let run = scan.run.resolve(environment);
+    if run.api_key.is_none() {
+        bail!("Give --api-key or set {API_KEY}.");
+    }
+    let (verification, verifier) = scan.run.verify.verifier(environment)?;
+    if let Some(out) = checkout {
+        checkout_dir(out)?;
+    }
+    let header = Header {
+        created: jiff::Timestamp::now(),
+        request,
+        rules,
         include: scan.include,
         exclude: scan.exclude,
-        findings: found
-            .into_iter()
-            .enumerate()
-            .map(|(n, finding)| Finding::new(finding, n as i64 + 1))
-            .collect(),
+        jev_model: scan
+            .model
+            .or_else(|| environment.model.clone())
+            .unwrap_or_default()
+            .as_str()
+            .to_string(),
+        verification,
     };
-    if let Some(file) = scan.review {
-        save_new(file, &review, pack)?;
-    }
-    anstream::print!("{}", output::findings_listing(&review.findings));
-    if !scan.quiet {
-        if !review.findings.is_empty() {
-            anstream::println!();
-        }
-        anstream::println!("{summary}");
-    }
-    Ok(if !review.findings.is_empty() && !scan.exit_zero {
-        EXIT_FINDINGS
-    } else {
-        EXIT_CLEAN
-    })
+    let session = Sessions::in_data_dir()?.create(&header)?;
+    eprintln!("session {}", session.id());
+    proceed(&session, &header, &run, &verifier, checkout, github_token)
+        .await
+        .with_context(|| resume_hint(session.id()))
 }
 
-async fn cmd_scan(scan: Scan<'_>, path: &Path, no_ignore: bool) -> Result<u8, Error> {
-    let (name, files) = if path.is_dir() {
+/// Goes on with session `id` where it stopped.
+async fn resume(
+    id: SessionId,
+    run: &RunArgs,
+    github_token: Option<&Token>,
+    environment: &Environment,
+) -> Result<u8, Error> {
+    let session = Sessions::in_data_dir()?.open(id)?;
+    let mut header = session.header()?;
+    let (verification, verifier) = run.verify.verifier(environment)?;
+    if verification != header.verification {
+        session.set_verification(&verification)?;
+        header.verification = verification;
+    }
+    proceed(
+        &session,
+        &header,
+        &run.resolve(environment),
+        &verifier,
+        None,
+        github_token,
+    )
+    .await
+    .with_context(|| resume_hint(id))
+}
+
+fn resume_hint(id: SessionId) -> String {
+    format!(
+        "session {id}; resume it with `{} resume --session {id}`",
+        crate::APP_NAME
+    )
+}
+
+/// Runs `session` from where it stopped: saves its rule sets, resolves and saves its source,
+/// asks jev what it has no answer to, has `verifier` judge every finding without a verdict, and
+/// prints the review.
+async fn proceed(
+    session: &Session,
+    header: &Header,
+    run: &Run,
+    verifier: &Verifier,
+    checkout: Option<&Path>,
+    github_token: Option<&Token>,
+) -> Result<u8, Error> {
+    let rule_files = match session.rules()? {
+        Some(files) => files,
+        None => {
+            let files = scan::read_rule_files(&header.rules).map_err(scan_error)?;
+            session.save_rules(&files)?;
+            files
+        }
+    };
+    let rule_sets = scan::parse_rule_files(&rule_files).map_err(scan_error)?;
+    let (files, changes, name) =
+        scanned_source(session, &header.request, checkout, github_token).await?;
+    let summary = match session.review()? {
+        Some((summary, _)) => summary,
+        None => {
+            let client = run.jev_client(session, &header.jev_model)?;
+            let scope = ScanScope {
+                include: header.include.clone(),
+                exclude: header.exclude.clone(),
+            };
+            let (found, summary) = run_jev_scan(
+                &rule_sets,
+                &client,
+                run.concurrency,
+                &files,
+                &scope,
+                changes.as_ref(),
+                &name,
+            )
+            .await?;
+            session.save_findings(&found, &summary)?;
+            summary
+        }
+    };
+    let review = verifier.verify(session, &files).await?;
+    print_review(&review, &summary, run.format, run.quiet)?;
+    Ok(exit_status(review.confirmed().len(), run.exit_zero))
+}
+
+/// The files `request` scans, the changes a diff scans, and the source's name; the source is
+/// resolved and saved in `session` the first time, and read from it after.
+async fn scanned_source(
+    session: &Session,
+    request: &Request,
+    checkout: Option<&Path>,
+    github_token: Option<&Token>,
+) -> Result<(ScannedFiles, Option<Changes>, String), Error> {
+    let saved = session.resolved()?;
+    let (source, untracked, commits) = match (request, saved) {
+        (Request::Disk { path, no_ignore }, saved) => {
+            let (name, disk) = disk_source(path, *no_ignore)?;
+            if saved.is_none() {
+                session.save_resolved(&Resolved::Disk { path: name.clone() }, None)?;
+            }
+            return Ok((ScannedFiles::Disk(disk), None, name));
+        }
+        (
+            _,
+            Some(SavedSource {
+                resolved: Resolved::Git { source, untracked },
+                pack: Some(pack),
+            }),
+        ) => (
+            *source,
+            untracked,
+            Arc::new(PackedCommits::new(Pack::from(pack))?),
+        ),
+        (
+            _,
+            Some(SavedSource {
+                resolved: Resolved::Git { .. },
+                pack: None,
+            }),
+        ) => bail!("the source is resolved, but its commits are not saved"),
+        (
+            _,
+            Some(SavedSource {
+                resolved: Resolved::Disk { .. },
+                ..
+            }),
+        ) => bail!("the source is resolved as files on disk, but the session scans commits"),
+        (
+            Request::Git {
+                repository,
+                selection,
+            },
+            None,
+        ) => resolve_git(repository, selection)?,
+        (Request::Github { repo, selection }, None) => {
+            let token = github_token
+                .ok_or_else(|| anyhow!("Give --github-token or set {GITHUB_TOKEN}."))?;
+            resolve_github(repo, selection, token).await?
+        }
+    };
+    if session.resolved()?.is_none() {
+        let resolved = Resolved::Git {
+            source: Box::new(source.clone()),
+            untracked: untracked.clone(),
+        };
+        session.save_resolved(&resolved, Some(commits.pack().as_bytes()))?;
+    }
+    let (files, changes) = git_source(&source, &untracked, commits)?;
+    write_checkout(&files, checkout)?;
+    Ok((
+        ScannedFiles::Git(files),
+        changes,
+        Source::from(source).name(),
+    ))
+}
+
+/// The files at `path` on disk, and their name.
+fn disk_source(path: &Path, no_ignore: bool) -> Result<(String, Disk), Error> {
+    if path.is_dir() {
         let root = std::fs::canonicalize(path).with_context(|| shown(path))?;
         let ignore = if no_ignore {
             IgnoreFiles::Off
         } else {
             IgnoreFiles::Apply
         };
-        (utf8_root(path, &root)?, Disk::Directory { root, ignore })
+        Ok((utf8_root(path, &root)?, Disk::Directory { root, ignore }))
     } else if path.is_file() {
         let absolute = std::path::absolute(path)?;
         let (Some(parent), Some(file_name)) = (absolute.parent(), absolute.file_name()) else {
@@ -622,25 +675,227 @@ async fn cmd_scan(scan: Scan<'_>, path: &Path, no_ignore: bool) -> Result<u8, Er
         let directory = std::fs::canonicalize(parent).with_context(|| shown(path))?;
         let root = directory.join(file_name);
         let name = SourcePath::from_base(&directory, &root).with_context(|| shown(path))?;
-        (
+        Ok((
             utf8_root(path, &root)?,
             Disk::File {
                 path: root.clone(),
                 name,
             },
-        )
+        ))
     } else {
         bail!("{}: no such file or directory", shown(path));
+    }
+}
+
+fn resolve_git(
+    start: &Path,
+    selection: &GitRequest,
+) -> Result<(GitSource, Vec<String>, Arc<PackedCommits>), Error> {
+    if !start.is_dir() {
+        bail!("--repository: {} is not a directory", shown(start));
+    }
+    let repo = GitRepo::open(start)?;
+    let name = utf8_root(start, repo.root())?;
+    let (selection, commits, untracked) = match selection {
+        GitRequest::Rev(rev) => {
+            let rev = repo.resolve_rev(rev)?;
+            let commits = repo.pack(&[&rev.commit])?;
+            (LocalSelection::Rev(rev), commits, Vec::new())
+        }
+        GitRequest::Diff(spec) => match repo.resolve_diff(spec)? {
+            ResolvedDiff::Commits(diff) => {
+                let commits = repo.pack(&[&diff.base, &diff.head])?;
+                (LocalSelection::Diff(diff), commits, Vec::new())
+            }
+            ResolvedDiff::ToDisk { base } => {
+                let WorkingTreePack {
+                    commits,
+                    tree,
+                    untracked,
+                    ..
+                } = repo.pack_working_tree(&base, scan::DIFF_CONTEXT)?;
+                (
+                    LocalSelection::DiffToDisk(GitDiffToDisk { base, tree }),
+                    commits,
+                    untracked
+                        .iter()
+                        .map(|path| path.as_str().to_string())
+                        .collect(),
+                )
+            }
+        },
     };
-    scan_and_save(
-        scan,
-        Source::LocalDir { path: name.clone() },
-        &files,
-        None,
-        None,
-        &name,
-    )
-    .await
+    Ok((
+        GitSource::LocalGitDir {
+            path: name,
+            git: selection,
+        },
+        untracked,
+        Arc::new(commits),
+    ))
+}
+
+async fn resolve_github(
+    repo: &GithubRepo,
+    selection: &GithubRequest,
+    token: &Token,
+) -> Result<(GitSource, Vec<String>, Arc<PackedCommits>), Error> {
+    let client = api::Client::new(Some(repo.host().clone()), token)?;
+    let selection = github_selection(selection, &client, repo).await?;
+    let commits = match &selection {
+        GithubSelection::Rev(rev) => fetched(repo, token, &[&rev.commit]).await?,
+        GithubSelection::Diff(GitDiff { base, head }) => {
+            fetched(repo, token, &[base, head]).await?
+        }
+        GithubSelection::PullRequest(GithubPullRequest { base, head, .. }) => {
+            let (base, head) = (fetch::object_id(base), fetch::object_id(head));
+            fetched(repo, token, &[&base, &head]).await?
+        }
+    };
+    Ok((
+        GitSource::GithubRepo {
+            repo: repo.clone(),
+            git: selection,
+        },
+        Vec::new(),
+        commits,
+    ))
+}
+
+/// `untracked` lists the files a diff to disk found untracked; they are left out of the diff
+/// and passed to the scan as untracked.
+fn git_source(
+    source: &GitSource,
+    untracked: &[String],
+    commits: Arc<PackedCommits>,
+) -> Result<(GitFiles, Option<Changes>), Error> {
+    let between = |base: &GitObjectId, head: &GitObjectId, untracked: &[RepoPath]| {
+        let mut diff = commits.changes_between_commits(base, head, scan::DIFF_CONTEXT, 0)?;
+        diff.files.retain(|file| !untracked.contains(&file.path));
+        git_files::changes(diff, untracked)
+    };
+    let (id, changes) = match source {
+        GitSource::LocalGitDir {
+            git: LocalSelection::Rev(GitRev { commit }),
+            ..
+        }
+        | GitSource::GithubRepo {
+            git: GithubSelection::Rev(GitRev { commit }),
+            ..
+        } => (commit.clone(), None),
+        GitSource::LocalGitDir {
+            git: LocalSelection::Diff(GitDiff { base, head }),
+            ..
+        }
+        | GitSource::GithubRepo {
+            git: GithubSelection::Diff(GitDiff { base, head }),
+            ..
+        } => (head.clone(), Some(between(base, head, &[])?)),
+        GitSource::LocalGitDir {
+            git: LocalSelection::DiffToDisk(GitDiffToDisk { base, tree }),
+            ..
+        } => {
+            let untracked = untracked
+                .iter()
+                .map(|path| RepoPath::new(path))
+                .collect::<Result<Vec<_>, _>>()?;
+            (tree.clone(), Some(between(base, tree, &untracked)?))
+        }
+        GitSource::GithubRepo {
+            git: GithubSelection::PullRequest(GithubPullRequest { base, head, .. }),
+            ..
+        } => {
+            let (base, head) = (fetch::object_id(base), fetch::object_id(head));
+            let changes = between(&base, &head, &[])?;
+            (head, Some(changes))
+        }
+    };
+    Ok((GitFiles { commits, id }, changes))
+}
+
+/// Asks jev about every state of `files`; its findings and the scan's summary. Every answer
+/// jev gives is kept in the client's caches, even when the scan fails.
+async fn run_jev_scan(
+    rule_sets: &[(PathBuf, RuleSet)],
+    client: &jev::api::Client,
+    concurrency: Concurrency,
+    files: &impl files::Source,
+    scope: &ScanScope,
+    changes: Option<&Changes>,
+    name: &str,
+) -> Result<(Vec<scan::Finding>, String), Error> {
+    let run = async {
+        let scanned = scan::scan(rule_sets, files, scope, changes).await?;
+        let reviewed = scan::review(&scanned, client, concurrency).await?;
+        Ok::<_, ScanError>((scanned, reviewed))
+    };
+    let ran = run.await;
+    let finished = client.finish();
+    let (scanned, reviewed) = ran.map_err(scan_error)?;
+    finished?;
+    if !reviewed.failures.is_empty() {
+        bail!(
+            "jev-scan: {} jev requests failed:\n{}",
+            reviewed.failures.len(),
+            reviewed.failures.join("\n")
+        );
+    }
+    let mut summary = format!(
+        "{} states reviewed in {name}, {} findings, {} failures",
+        scanned.states.len(),
+        reviewed.findings.len(),
+        reviewed.failures.len()
+    );
+    if !scanned.not_text.is_empty() {
+        let paths: Vec<String> = scanned.not_text.iter().map(ToString::to_string).collect();
+        summary.push_str(&format!(
+            "\n{} files not reviewed, as they are not UTF-8 text: {}",
+            paths.len(),
+            paths.join(", ")
+        ));
+    }
+    Ok((reviewed.findings, summary))
+}
+
+/// As text, prints the confirmed findings, then the summary and verdict counts unless `quiet`.
+fn print_review(review: &Review, summary: &str, format: Format, quiet: bool) -> Result<(), Error> {
+    match format {
+        Format::Text => {
+            let listing = output::findings_listing(review.confirmed());
+            anstream::print!("{listing}");
+            if !quiet {
+                if !listing.is_empty() {
+                    anstream::println!();
+                }
+                anstream::println!("{summary}");
+                let mut verdicts = format!(
+                    "{} findings confirmed, {} rejected",
+                    review.count(Verdict::Confirmed),
+                    review.count(Verdict::Rejected)
+                );
+                if review.pending() > 0 {
+                    verdicts.push_str(&format!(", {} without a verdict", review.pending()));
+                }
+                anstream::println!("{verdicts}");
+            }
+        }
+        Format::Json => writeln!(std::io::stdout(), "{}", output::review_json(review))?,
+        Format::Md => {
+            let templates = Templates::new().context("the markdown templates")?;
+            let markdown =
+                output::review_markdown(&templates, review).context("the markdown review")?;
+            writeln!(std::io::stdout(), "{markdown}")?
+        }
+    }
+    Ok(())
+}
+
+fn exit_status(confirmed: usize, exit_zero: bool) -> u8 {
+    if confirmed > 0 && !exit_zero {
+        EXIT_FINDINGS
+    } else {
+        EXIT_CLEAN
+    }
 }
 
 /// Makes `out` an empty directory for --checkout: creates it when it does not exist.
@@ -670,117 +925,35 @@ fn write_checkout(files: &GitFiles, out: Option<&Path>) -> Result<(), Error> {
     Ok(())
 }
 
-async fn cmd_scan_git(
-    scan: Scan<'_>,
-    repository: Option<&Path>,
-    rev: Option<&GitRevision>,
-    diff: Option<&GitDiffSpec>,
-    checkout: Option<&Path>,
-) -> Result<u8, Error> {
-    if let Some(out) = checkout {
-        checkout_dir(out)?;
-    }
-    let start = match repository {
-        Some(dir) => {
-            if !dir.is_dir() {
-                bail!("--repository: {} is not a directory", shown(dir));
-            }
-            dir.to_path_buf()
-        }
-        None => std::env::current_dir().context("current directory")?,
-    };
-    let repo = GitRepo::open(&start)?;
-    let name = utf8_root(&start, repo.root())?;
-    let (selection, commits, id, changes) = match (rev, diff) {
-        (Some(rev), _) => {
-            let rev = repo.resolve_rev(rev)?;
-            let commits = repo.pack(&[&rev.commit])?;
-            let id = rev.commit.clone();
-            (LocalSelection::Rev(rev), commits, id, None)
-        }
-        (None, Some(spec)) => match repo.resolve_diff(spec)? {
-            ResolvedDiff::Commits(diff) => {
-                let commits = repo.pack(&[&diff.base, &diff.head])?;
-                let changes = git_files::changes(
-                    commits.changes_between_commits(
-                        &diff.base,
-                        &diff.head,
-                        scan::DIFF_CONTEXT,
-                        0,
-                    )?,
-                    &[],
-                )?;
-                let id = diff.head.clone();
-                (LocalSelection::Diff(diff), commits, id, Some(changes))
-            }
-            ResolvedDiff::ToDisk { base } => {
-                let WorkingTreePack {
-                    commits,
-                    tree,
-                    diff,
-                    untracked,
-                } = repo.pack_working_tree(&base, scan::DIFF_CONTEXT)?;
-                let changes = git_files::changes(diff, &untracked)?;
-                let selection = LocalSelection::DiffToDisk(GitDiffToDisk {
-                    base,
-                    tree: tree.clone(),
-                });
-                (selection, commits, tree, Some(changes))
-            }
-        },
-        (None, None) => bail!("scan-git: give --rev or --diff"),
-    };
-    let files = GitFiles {
-        commits: Arc::new(commits),
-        id,
-    };
-    write_checkout(&files, checkout)?;
-    let pack = files.commits.pack().clone();
-    scan_and_save(
-        scan,
-        Source::LocalGitDir {
-            path: name.clone(),
-            git: selection,
-        },
-        &files,
-        changes.as_ref(),
-        Some(pack.as_bytes()),
-        &name,
-    )
-    .await
-}
-
 async fn github_selection(
-    pr: Option<NonZeroU64>,
-    rev: Option<&GitRevision>,
-    diff: Option<&DiffRange>,
+    selection: &GithubRequest,
     client: &api::Client,
     repo: &GithubRepo,
 ) -> Result<GithubSelection, Error> {
-    if let Some(number) = pr {
-        let pull_request = client.pull_request(repo, number).await?;
-        return Ok(GithubSelection::PullRequest(GithubPullRequest {
-            base: client
-                .merge_base(repo, &pull_request.target, &pull_request.head)
-                .await?,
-            head: pull_request.head,
-            number,
-        }));
-    }
-    if let Some(range) = diff {
-        let mut base = client.commit(repo, &fetch::git_ref(&range.base)).await?;
-        let head = client.commit(repo, &fetch::git_ref(&range.head)).await?;
-        if range.from == DiffBase::MergeBase {
-            base = client.merge_base(repo, &base, &head).await?;
+    let commit = match selection {
+        GithubRequest::PullRequest(number) => {
+            let pull_request = client.pull_request(repo, *number).await?;
+            return Ok(GithubSelection::PullRequest(GithubPullRequest {
+                base: client
+                    .merge_base(repo, &pull_request.target, &pull_request.head)
+                    .await?,
+                head: pull_request.head,
+                number: *number,
+            }));
         }
-        return Ok(GithubSelection::Diff(GitDiff {
-            base: fetch::object_id(&base),
-            head: fetch::object_id(&head),
-        }));
-    }
-    let commit = match rev {
-        Some(rev) => client.commit(repo, &fetch::git_ref(rev)).await?,
-        None => client.default_branch_head(repo).await?,
+        GithubRequest::Diff(range) => {
+            let mut base = client.commit(repo, &fetch::git_ref(&range.base)).await?;
+            let head = client.commit(repo, &fetch::git_ref(&range.head)).await?;
+            if range.from == DiffBase::MergeBase {
+                base = client.merge_base(repo, &base, &head).await?;
+            }
+            return Ok(GithubSelection::Diff(GitDiff {
+                base: fetch::object_id(&base),
+                head: fetch::object_id(&head),
+            }));
+        }
+        GithubRequest::Rev(rev) => client.commit(repo, &fetch::git_ref(rev)).await?,
+        GithubRequest::DefaultBranch => client.default_branch_head(repo).await?,
     };
     Ok(GithubSelection::Rev(GitRev {
         commit: fetch::object_id(&commit),
@@ -796,157 +969,71 @@ async fn fetched(
     Ok(Arc::new(PackedCommits::new(pack)?))
 }
 
-async fn fetched_diff(
-    repo: &GithubRepo,
-    token: &Token,
-    base: GitObjectId,
-    head: GitObjectId,
-) -> Result<(GitFiles, Option<Changes>), Error> {
-    let commits = fetched(repo, token, &[&base, &head]).await?;
-    let diff = commits.changes_between_commits(&base, &head, scan::DIFF_CONTEXT, 0)?;
-    Ok((
-        GitFiles { commits, id: head },
-        Some(git_files::changes(diff, &[])?),
-    ))
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn cmd_scan_github(
-    scan: Scan<'_>,
-    repo: &GithubRepo,
-    github: &api::Client,
-    token: &Token,
-    rev: Option<&GitRevision>,
-    diff: Option<&DiffRange>,
-    pr: Option<NonZeroU64>,
-    checkout: Option<&Path>,
-) -> Result<u8, Error> {
-    if let Some(out) = checkout {
-        checkout_dir(out)?;
-    }
-    let selection = github_selection(pr, rev, diff, github, repo).await?;
-    let (files, changes) = match &selection {
-        GithubSelection::Rev(rev) => {
-            let commits = fetched(repo, token, &[&rev.commit]).await?;
-            (
-                GitFiles {
-                    commits,
-                    id: rev.commit.clone(),
-                },
-                None,
-            )
+async fn cmd_auth(action: AuthAction, credentials: &verify::Credentials) -> Result<u8, Error> {
+    let text = match action {
+        AuthAction::Login { device_code } => {
+            verify::chatgpt_login(credentials, device_code).await?;
+            "Signed in to ChatGPT.".to_string()
         }
-        GithubSelection::Diff(GitDiff { base, head }) => {
-            fetched_diff(repo, token, base.clone(), head.clone()).await?
+        AuthAction::Logout => if verify::chatgpt_logout(credentials).await? {
+            "Signed out of ChatGPT."
+        } else {
+            "Not signed in to ChatGPT."
         }
-        GithubSelection::PullRequest(GithubPullRequest { base, head, .. }) => {
-            fetched_diff(repo, token, fetch::object_id(base), fetch::object_id(head)).await?
-        }
-    };
-    write_checkout(&files, checkout)?;
-    let pack = files.commits.pack().clone();
-    let name = format!("{}/{}", repo.host(), repo.name());
-    scan_and_save(
-        scan,
-        Source::GithubRepo {
-            repo: repo.clone(),
-            git: selection,
-        },
-        &files,
-        changes.as_ref(),
-        Some(pack.as_bytes()),
-        &name,
-    )
-    .await
-}
-
-async fn cmd_submit_github(file: Option<&Path>, token: &Token) -> Result<(), Error> {
-    let (review, pack) = with_review(review_path(file, "submit-github")?, |store, review| {
-        Ok((review, store.load_pack()?))
-    })?;
-    ensure_judged(&review)?;
-    let Source::GithubRepo {
-        repo,
-        git: GithubSelection::PullRequest(pr),
-    } = &review.source
-    else {
-        bail!("The review is not of a GitHub pull request.");
-    };
-    let client = api::Client::new(Some(repo.host().clone()), token)?;
-    let diff = Diff::try_from(
-        PackedCommits::new(Pack::from(pack))?.changes_between_commits(
-            &fetch::object_id(&pr.base),
-            &fetch::object_id(&pr.head),
-            api::REVIEW_DIFF_CONTEXT,
-            api::REVIEW_INTER_HUNK_CONTEXT,
-        )?,
-    )?;
-    let url = pr_review::submit(&client, repo, pr, &review, &diff).await?;
-    writeln!(std::io::stdout(), "{url}")?;
-    Ok(())
-}
-
-fn cmd_pending(file: Option<&Path>, format: PendingFormat, quiet: bool) -> Result<(), Error> {
-    let review = with_review(review_path(file, "pending")?, |_, review| Ok(review))?;
-    match format {
-        PendingFormat::Text => {
-            let pending: Vec<&Finding> = review
-                .findings
-                .iter()
-                .filter(|f| f.judgment.is_none())
-                .collect();
-            if pending.is_empty() {
-                if !quiet {
-                    anstream::println!("No findings without a verdict.");
-                }
+        .to_string(),
+        AuthAction::List => {
+            let file = credentials.chatgpt_file();
+            let mut lines = vec![if file.is_file() {
+                format!("Signed in to ChatGPT: {}", shown(&file))
             } else {
-                anstream::print!("{}", output::findings_listing(pending));
+                "Not signed in to ChatGPT.".to_string()
+            }];
+            for name in verify::chatgpt_token_variables() {
+                if std::env::var_os(name).is_some_and(|value| !value.is_empty()) {
+                    lines.push(format!(
+                        "{name} is set, and is used instead of the sign-in."
+                    ));
+                }
             }
+            lines.join("\n")
         }
-        PendingFormat::Json => write!(std::io::stdout(), "{}", output::pending_lines(&review))?,
-    }
-    Ok(())
-}
-
-fn judge(
-    file: Option<&Path>,
-    command: &str,
-    index: NonZeroU64,
-    reason: &str,
-    verdict: Verdict,
-) -> Result<(), Error> {
-    let index = index.get();
-    let path = review_path(file, command)?;
-    if !path.is_file() {
-        bail!("{}: no such review file", shown(path));
-    }
-    let judgment = Judgment {
-        verdict,
-        reason: reason.to_string(),
-    };
-    store::open(path, |store| Ok(store.judge(index, &judgment)?))?;
-    writeln!(std::io::stdout(), "Finding {index} {verdict}")?;
-    Ok(())
-}
-
-fn cmd_show(file: Option<&Path>, format: Format) -> Result<(), Error> {
-    let review = judged_review(file, "show")?;
-    let text = match format {
-        Format::Json => output::review_json(&review),
-        Format::Md => output::review_markdown(&review),
     };
     writeln!(std::io::stdout(), "{text}")?;
-    Ok(())
+    Ok(EXIT_CLEAN)
+}
+
+fn cmd_sessions() -> Result<u8, Error> {
+    let mut out = String::new();
+    for listed in Sessions::in_data_dir()?.list()? {
+        match listed.state {
+            Ok((header, stage)) => {
+                out.push_str(&format!(
+                    "{}  {}  {stage}  {}  ({})\n",
+                    listed.id, header.created, header.request, header.verification.model
+                ));
+            }
+            Err(e) => out.push_str(&format!("{}  {e:#}\n", listed.id)),
+        }
+    }
+    write!(std::io::stdout(), "{out}")?;
+    Ok(EXIT_CLEAN)
+}
+
+fn cmd_show(id: SessionId, format: Format) -> Result<u8, Error> {
+    let session = Sessions::in_data_dir()?.open(id)?;
+    let Some((summary, review)) = session.review()? else {
+        bail!(
+            "session {id} has not finished its scan; resume it with `{} resume --session {id}`",
+            crate::APP_NAME
+        );
+    };
+    print_review(&review, &summary, format, false)?;
+    Ok(EXIT_CLEAN)
 }
 
 async fn run(cli: Cli) -> Result<u8, Error> {
     let environment = Environment::read(cli.env_file.as_deref())?;
-    let file = cli.review.as_deref();
-    let github_token = |token: Option<Token>| -> Result<Token, Error> {
-        token
-            .or_else(|| environment.github_token.clone())
-            .ok_or_else(|| anyhow!("Give --github-token or set {GITHUB_TOKEN}."))
-    };
+    let github_token = |token: Option<Token>| token.or_else(|| environment.github_token.clone());
     match cli.command {
         Command::Scan {
             path,
@@ -954,8 +1041,14 @@ async fn run(cli: Cli) -> Result<u8, Error> {
             scan,
             ..
         } => {
-            let scan = scan.resolve(file, &environment)?;
-            cmd_scan(scan, &path, no_ignore).await
+            if !path.exists() {
+                bail!("{}: no such file or directory", shown(&path));
+            }
+            let request = Request::Disk {
+                path: absolute(&path)?,
+                no_ignore,
+            };
+            start(scan, request, None, None, &environment).await
         }
         Command::ScanGit {
             repository,
@@ -964,15 +1057,20 @@ async fn run(cli: Cli) -> Result<u8, Error> {
             checkout,
             scan,
         } => {
-            let scan = scan.resolve(file, &environment)?;
-            cmd_scan_git(
-                scan,
-                repository.as_deref(),
-                rev.as_ref(),
-                diff.as_ref(),
-                checkout.as_deref(),
-            )
-            .await
+            let start_dir = match repository {
+                Some(dir) => dir,
+                None => std::env::current_dir().context("current directory")?,
+            };
+            let selection = match (rev, diff) {
+                (Some(rev), None) => GitRequest::Rev(rev),
+                (None, Some(diff)) => GitRequest::Diff(diff),
+                _ => bail!("scan-git: give one of --rev and --diff"),
+            };
+            let request = Request::Git {
+                repository: absolute(&start_dir)?,
+                selection,
+            };
+            start(scan, request, checkout.as_deref(), None, &environment).await
         }
         Command::ScanGithub {
             github,
@@ -984,38 +1082,40 @@ async fn run(cli: Cli) -> Result<u8, Error> {
             checkout,
             scan,
         } => {
-            let scan = scan.resolve(file, &environment)?;
-            let token = github_token(token)?;
+            let token = github_token(token)
+                .ok_or_else(|| anyhow!("Give --github-token or set {GITHUB_TOKEN}."))?;
             let client = api::Client::new(
                 github_host.or_else(|| environment.github_host.clone()),
                 &token,
             )?;
-            let repo = GithubRepo::new(client.host().clone(), github);
-            cmd_scan_github(
+            let selection = match (rev, diff, pr) {
+                (None, None, None) => GithubRequest::DefaultBranch,
+                (Some(rev), None, None) => GithubRequest::Rev(rev),
+                (None, Some(diff), None) => GithubRequest::Diff(diff),
+                (None, None, Some(pr)) => GithubRequest::PullRequest(pr),
+                _ => bail!("scan-github: give at most one of --rev, --diff and --pr"),
+            };
+            let request = Request::Github {
+                repo: GithubRepo::new(client.host().clone(), github),
+                selection,
+            };
+            start(
                 scan,
-                &repo,
-                &client,
-                &token,
-                rev.as_ref(),
-                diff.as_ref(),
-                pr,
+                request,
                 checkout.as_deref(),
+                Some(&token),
+                &environment,
             )
             .await
         }
-        Command::Pending { format, quiet } => cmd_pending(file, format, quiet).map(|()| EXIT_CLEAN),
-        Command::Confirm { index, reason } => {
-            judge(file, "confirm", index, &reason, Verdict::Confirmed).map(|()| EXIT_CLEAN)
-        }
-        Command::Reject { index, reason } => {
-            judge(file, "reject", index, &reason, Verdict::Rejected).map(|()| EXIT_CLEAN)
-        }
-        Command::Show { format } => cmd_show(file, format).map(|()| EXIT_CLEAN),
-        Command::SubmitGithub {
+        Command::Resume {
+            session,
             github_token: token,
-        } => cmd_submit_github(file, &github_token(token)?)
-            .await
-            .map(|()| EXIT_CLEAN),
+            run,
+        } => resume(session, &run, github_token(token).as_ref(), &environment).await,
+        Command::Sessions => cmd_sessions(),
+        Command::Show { session, format } => cmd_show(session, format),
+        Command::Auth { action } => cmd_auth(action, &verify::Credentials::in_config_dir()?).await,
     }
 }
 

@@ -1,16 +1,36 @@
 pub const DIFF_CONTEXT: u32 = 20;
 
-static RULE_ID: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-    regex::Regex::new(r"^[^#]+#[1-9][0-9]*$").expect("a valid rule id pattern")
-});
+/// The file a finding is in, by its path from the scanned source's top.
+#[nutype::nutype(
+    validate(not_empty),
+    derive(
+        Debug,
+        Clone,
+        PartialEq,
+        Eq,
+        PartialOrd,
+        Ord,
+        Hash,
+        Display,
+        Deref,
+        Serialize,
+        Deserialize
+    )
+)]
+pub struct FindingFile(String);
 
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+/// A rule's id: its rule set's file name and its number in the set, from 1, as `python.yaml#2`.
+#[nutype::nutype(
+    validate(regex = r"^[^#]+#[1-9][0-9]*$"),
+    derive(Debug, Clone, PartialEq, Eq, Display, Deref, Serialize, Deserialize)
+)]
+pub struct RuleId(String);
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Finding {
-    #[validate(length(min = 1))]
-    pub file: String,
+    pub file: FindingFile,
     pub line_range: LineRange,
-    #[validate(regex(path = *RULE_ID))]
-    pub rule: String,
+    pub rule: RuleId,
     pub probability: Probability,
     pub flags: String,
     pub violation: String,
@@ -33,7 +53,7 @@ use crate::jev::ask;
 use crate::languages::{self, Syntax, TestMarker};
 use crate::lines::LineRange;
 use crate::non_empty::NonEmpty;
-use crate::rules::{Conditions, Language, RuleSet};
+use crate::rules::{Conditions, Language, RuleFile, RuleSet};
 use crate::source_path::SourcePath;
 use crate::state::{Body, DiffHunk, Extent, State, StateKind};
 
@@ -52,6 +72,8 @@ pub struct Changes {
 pub struct Scanned {
     pub states: Vec<State>,
     pub rule_sets: BTreeMap<PathBuf, RuleSet>,
+    /// The files the scope admits that are not UTF-8 text, so no rule set reviewed.
+    pub not_text: Vec<SourcePath>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -130,13 +152,11 @@ fn yaml_files(directory: &Path) -> Result<Vec<PathBuf>, Error> {
     Ok(found)
 }
 
-fn rule_sets(
-    rules: &[PathBuf],
-    loaded: &mut BTreeMap<PathBuf, RuleSet>,
-) -> Result<Vec<SetConditions>, ScanError> {
-    let mut sets: Vec<SetConditions> = Vec::new();
+/// Every rule set file in `directories`, in order, each once.
+pub fn read_rule_files(directories: &[PathBuf]) -> Result<Vec<RuleFile>, ScanError> {
+    let mut files = Vec::new();
     let mut seen: HashSet<PathBuf> = HashSet::new();
-    for directory in rules {
+    for directory in directories {
         let directory = std::fs::canonicalize(directory).map_err(|e| {
             ScanError::Jev(format!("rule sets directory {}: {e}", directory.display()))
         })?;
@@ -147,16 +167,32 @@ fn rule_sets(
             )));
         }
         for path in yaml_files(&directory)? {
-            if !loaded.contains_key(&path) {
-                let parsed = RuleSet::load(&path).map_err(|e| ScanError::Jev(format!("{e:#}")))?;
-                loaded.insert(path.clone(), parsed);
+            if seen.insert(path.clone()) {
+                files.push(RuleFile::read(&path).map_err(|e| ScanError::Jev(format!("{e:#}")))?);
             }
-            let Conditions::Given(when) = &loaded[&path].when else {
-                continue;
-            };
-            if !seen.insert(path.clone()) {
-                continue;
-            }
+        }
+    }
+    Ok(files)
+}
+
+/// The rule sets of `files`, in their order.
+pub fn parse_rule_files(files: &[RuleFile]) -> Result<Vec<(PathBuf, RuleSet)>, ScanError> {
+    files
+        .iter()
+        .map(|file| {
+            let set = file.parse().map_err(|e| ScanError::Jev(format!("{e:#}")))?;
+            Ok((file.path.clone(), set))
+        })
+        .collect()
+}
+
+fn set_conditions(rule_sets: &[(PathBuf, RuleSet)]) -> Result<Vec<SetConditions>, ScanError> {
+    let mut sets: Vec<SetConditions> = Vec::new();
+    for (path, set) in rule_sets {
+        let Conditions::Given(when) = &set.when else {
+            continue;
+        };
+        {
             let conditions = when
                 .iter()
                 .map(|w| {
@@ -172,7 +208,10 @@ fn rule_sets(
                 })
                 .collect::<Result<_, Error>>()
                 .with_context(|| path.display().to_string())?;
-            sets.push(SetConditions { path, conditions });
+            sets.push(SetConditions {
+                path: path.clone(),
+                conditions,
+            });
         }
     }
     Ok(sets)
@@ -426,11 +465,12 @@ pub struct ScanRun<'s, S: Source> {
     source: &'s S,
     rule_sets: BTreeMap<PathBuf, RuleSet>,
     selection: BTreeMap<File, NonEmpty<PathBuf>>,
+    not_text: Vec<SourcePath>,
 }
 
 impl<'s, S: Source> ScanRun<'s, S> {
     async fn select(
-        rules: &[PathBuf],
+        rule_sets: &[(PathBuf, RuleSet)],
         source: &'s S,
         scope: &ScanScope,
         candidates: impl Iterator<Item = Result<SourcePath, Error>>,
@@ -444,9 +484,10 @@ impl<'s, S: Source> ScanRun<'s, S> {
         };
         let excluded =
             Spec::from_lines(scope.exclude.iter().map(String::as_str)).context("--exclude")?;
-        let mut rule_sets = BTreeMap::new();
-        let sets = sets_in(self::rule_sets(rules, &mut rule_sets)?, source)?;
+        let sets = sets_in(set_conditions(rule_sets)?, source)?;
+        let rule_sets = rule_sets.iter().cloned().collect();
         let mut selection = BTreeMap::new();
+        let mut not_text = Vec::new();
         for path in candidates {
             let path = path?;
             if !included.admits(&path) || excluded.check(&path) == Check::Included {
@@ -454,8 +495,8 @@ impl<'s, S: Source> ScanRun<'s, S> {
             }
             let text = match source.read_text(&path).await {
                 Ok(text) => text,
-                Err(ReadTextError::NotUtf8(e)) => {
-                    tracing::debug!("skipping {path}: not UTF-8 text: {e}");
+                Err(ReadTextError::NotUtf8(_)) => {
+                    not_text.push(path);
                     continue;
                 }
                 Err(ReadTextError::Read(e)) => return Err(e.context(path.to_string()).into()),
@@ -477,6 +518,7 @@ impl<'s, S: Source> ScanRun<'s, S> {
             source,
             rule_sets,
             selection,
+            not_text,
         })
     }
 
@@ -487,12 +529,16 @@ impl<'s, S: Source> ScanRun<'s, S> {
             .into_iter()
             .filter(|(path, _)| named.contains(path))
             .collect();
-        Scanned { states, rule_sets }
+        Scanned {
+            states,
+            rule_sets,
+            not_text: self.not_text,
+        }
     }
 }
 
 pub async fn scan(
-    rules: &[PathBuf],
+    rule_sets: &[(PathBuf, RuleSet)],
     source: &impl Source,
     scope: &ScanScope,
     changes: Option<&Changes>,
@@ -513,7 +559,7 @@ pub async fn scan(
                 .map(Ok),
         ),
     };
-    let run = ScanRun::select(rules, source, scope, candidates).await?;
+    let run = ScanRun::select(rule_sets, source, scope, candidates).await?;
     let mut states = Vec::new();
     for (file, sets) in &run.selection {
         let text = run
@@ -636,9 +682,11 @@ pub async fn review(
                 continue;
             }
             found.push(Finding {
-                file: state.file.clone(),
+                file: FindingFile::try_new(state.file.clone())
+                    .with_context(|| format!("a finding's file: {:?}", state.file))?,
                 line_range: state.line_range,
-                rule: format!("{}#{position}", file_name(set)),
+                rule: RuleId::try_new(format!("{}#{position}", file_name(set)))
+                    .with_context(|| format!("a rule id of {}", set.display()))?,
                 probability: Probability::try_new(
                     (answer.probability.into_inner() * 100.0).round() / 100.0,
                 )
@@ -650,7 +698,7 @@ pub async fn review(
             });
         }
     }
-    let on_lines: HashSet<(String, String)> = found
+    let on_lines: HashSet<(FindingFile, String)> = found
         .iter()
         .filter(|f| f.state.extent() == Extent::Lines)
         .map(|f| (f.file.clone(), f.flags.clone()))

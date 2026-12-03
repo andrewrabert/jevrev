@@ -1,99 +1,46 @@
-use std::sync::LazyLock;
+use crate::session::Finding;
 
-use crate::store::Finding;
+/// The review's template: its front matter, then its confirmed findings by rule, each as
+/// FILE:LINES and the reason of its verdict.
+const REVIEW: &str = r#"---
+{{ model.front_matter }}
+---
 
-const FRONT_MATTER: &str = "---\n{{ model.front_matter }}\n---\n\n";
+{% for rule in model.rules %}
+{%- if not loop.first %}
 
-const TRAILER: &str = "\n\n---\n<sub>Posted by an agent</sub>\n";
+{% endif -%}
+### {{ rule.flags }}
+{% for f in rule.findings %}
+- {{ f.finding.file }}:{{ f.finding.line_range.start }}{% if f.finding.line_range.start != f.finding.line_range.end %}-{{ f.finding.line_range.end }}{% endif %}: {{ f.judgment.reason if f.judgment else "" }}
+{%- endfor %}
+{%- endfor %}"#;
 
-const FINDING_LINES: &str = "{{ f.finding.file }}:{{ f.finding.line_range.start }}{% if f.finding.line_range.start != f.finding.line_range.end %}-{{ f.finding.line_range.end }}{% endif %}";
+const REVIEW_NAME: &str = "review.md";
 
-const PR_COMMENT: &str = "{{ model.reason }}
-
-<details>
-<summary>What this flags</summary>
-
-{{ model.flags }}
-
-</details>";
-
-static PR_REVIEW: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "Findings: {{{{ model.found }}}}
-{{%- if model.outside is not none %}}
-
-In files this pull request does not change:
-{{%- for rule in model.outside %}}
-
-### {{{{ rule.flags }}}}
-{{% for f in rule.findings %}}
-- `{FINDING_LINES}`: {{{{ f.judgment.reason if f.judgment else \"\" }}}}
-{{%- endfor %}}
-{{%- endfor %}}
-{{%- if model.left_out %}}
-
-And {{{{ model.left_out }}}} more, left out for length.
-{{%- endif %}}
-{{%- endif %}}{TRAILER}"
-    )
-});
-
-static REVIEW: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "{FRONT_MATTER}{{% for rule in model.rules %}}
-{{%- if not loop.first %}}
-
-{{% endif -%}}
-### {{{{ rule.flags }}}}
-{{% for f in rule.findings %}}
-- {FINDING_LINES}
-{{%- endfor %}}
-{{%- endfor %}}"
-    )
-});
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Template {
-    Review,
-    PrReview,
-    PrComment,
+/// The markdown templates, ready to render.
+pub struct Templates {
+    environment: minijinja::Environment<'static>,
 }
 
-impl Template {
-    fn name(self) -> &'static str {
-        match self {
-            Template::Review => "review.md",
-            Template::PrReview => "pr_review.md",
-            Template::PrComment => "pr_comment.md",
-        }
+impl Templates {
+    pub fn new() -> Result<Templates, minijinja::Error> {
+        let mut environment = minijinja::Environment::new();
+        environment.set_syntax(
+            minijinja::syntax::SyntaxConfig::builder()
+                .keep_trailing_newline(true)
+                .build()?,
+        );
+        environment.add_template(REVIEW_NAME, REVIEW)?;
+        Ok(Templates { environment })
     }
-}
 
-static ENVIRONMENT: LazyLock<minijinja::Environment<'static>> = LazyLock::new(|| {
-    let mut environment = minijinja::Environment::new();
-    environment.set_syntax(
-        minijinja::syntax::SyntaxConfig::builder()
-            .keep_trailing_newline(true)
-            .build()
-            .expect("the default syntax"),
-    );
-    for (template, source) in [
-        (Template::Review, REVIEW.as_str()),
-        (Template::PrReview, PR_REVIEW.as_str()),
-        (Template::PrComment, PR_COMMENT),
-    ] {
-        environment
-            .add_template(template.name(), source)
-            .expect("a valid template");
+    /// The review of `model`, as markdown.
+    pub fn review<M: serde::Serialize>(&self, model: &M) -> Result<String, minijinja::Error> {
+        self.environment
+            .get_template(REVIEW_NAME)?
+            .render(minijinja::context! { model => minijinja::value::Serde(model) })
     }
-    environment
-});
-
-pub fn render<M: serde::Serialize>(template: Template, model: &M) -> String {
-    ENVIRONMENT
-        .get_template(template.name())
-        .and_then(|t| t.render(minijinja::context! { model => minijinja::value::Serde(model) }))
-        .expect("a template that renders every model")
 }
 
 #[derive(serde::Serialize)]
