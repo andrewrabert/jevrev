@@ -94,6 +94,7 @@ No scan writes to the code it reads. `scan-git` and `scan-github` read the code 
 | `-i`/`--include PATTERN` | | Scan only files PATTERN matches, in gitignore syntax. Repeat for more. |
 | `-e`/`--exclude PATTERN` | | Leave out files PATTERN matches. Repeat for more. Wins over `--include`. |
 | `--no-ignore` | | `scan` only. Also scan files that `.ignore` files match, and inside a git repository files that its `.gitignore` files, `.git/info/exclude` or the global excludes file match. `scan` given a single file scans it regardless. |
+| `--show-selection` | | Print each file the scan would review and the rule sets that select it, and exit. Starts no session and asks neither jev nor the model, so it needs no keys. Conflicts with `--checkout`. |
 | `--exit-zero` | | Exit 0 even with confirmed findings. |
 | `-q`/`--quiet` | | Print the findings and nothing else. |
 | `--format` | | `text`, the confirmed findings [default]; `json`, the whole review; or `md`, the confirmed findings as markdown. |

@@ -4,7 +4,6 @@ use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 use std::path::{Component, Path};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use grep_printer::{StandardBuilder, SummaryBuilder, SummaryKind};
 use grep_regex::RegexMatcherBuilder;
@@ -19,8 +18,6 @@ use crate::session::{JudgeError, Judgment, Session, Verdict};
 
 /// The byte limit on a whole-file read_source and on grep_source's total output.
 pub(crate) const MAX_BYTES: usize = 256 * 1024;
-
-const COMPLETE: &str = "The review is complete. End your turn and reply with only \"Done\".";
 
 /// The scanned source: each file's text, or none for a file that is not UTF-8 text, by its
 /// path from the source's top.
@@ -472,33 +469,17 @@ fn glob(tree: &Tree, args: &GlobArgs) -> Result<String, ToolExecutionError> {
     Ok(capped(found.join("\n")))
 }
 
-/// The review the model judges: its session, and whether the model finished it.
+/// The review the model judges: its session, where each verdict is saved as it is given.
 pub struct Judging {
     session: Session,
-    finished: AtomicBool,
 }
 
 impl Judging {
     pub fn new(session: Session) -> Judging {
-        Judging {
-            session,
-            finished: AtomicBool::new(false),
-        }
-    }
-
-    pub fn is_finished(&self) -> bool {
-        self.finished.load(Ordering::SeqCst)
-    }
-
-    fn ensure_open(&self) -> Result<(), ToolExecutionError> {
-        if self.is_finished() {
-            return Err(ToolExecutionError::refused(COMPLETE));
-        }
-        Ok(())
+        Judging { session }
     }
 
     fn judge(&self, verdict: Verdict, args: VerdictArgs) -> Result<String, ToolExecutionError> {
-        self.ensure_open()?;
         if args.reason.trim().is_empty() {
             return Err(ToolExecutionError::invalid_args(
                 "reason must be a non-empty string.",
@@ -515,31 +496,6 @@ impl Judging {
         })?;
         Ok(format!("Finding {index} {verdict}"))
     }
-
-    fn finish(&self) -> Result<String, ToolExecutionError> {
-        self.ensure_open()?;
-        let Some((_, review)) = self
-            .session
-            .review()
-            .map_err(|e| ToolExecutionError::other(format!("{e:#}")))?
-        else {
-            return Err(ToolExecutionError::other("The session holds no findings."));
-        };
-        let pending: Vec<String> = review
-            .findings
-            .iter()
-            .filter(|f| f.judgment.is_none())
-            .map(|f| f.index.to_string())
-            .collect();
-        if !pending.is_empty() {
-            return Err(ToolExecutionError::invalid_args(format!(
-                "Findings without a verdict: {}",
-                pending.join(", ")
-            )));
-        }
-        self.finished.store(true, Ordering::SeqCst);
-        Ok(COMPLETE.to_string())
-    }
 }
 
 #[derive(serde::Deserialize, JsonSchema)]
@@ -549,9 +505,6 @@ pub struct VerdictArgs {
     /// One sentence on why
     reason: String,
 }
-
-#[derive(serde::Deserialize, JsonSchema)]
-pub struct FinishArgs {}
 
 macro_rules! judging_tool {
     ($tool:ident, $name:literal, $description:literal, $args:ty, |$judging:ident, $call_args:ident| $call:expr) => {
@@ -606,14 +559,6 @@ judging_tool!(
     "Reject a finding: its lines do not break the rule. The reason is one sentence on why.",
     VerdictArgs,
     |judging, args| judging.judge(Verdict::Rejected, args)
-);
-
-judging_tool!(
-    FinishReview,
-    "finish",
-    "Finish the review, once every finding is confirmed or rejected.",
-    FinishArgs,
-    |judging, _args| judging.finish()
 );
 
 #[cfg(test)]

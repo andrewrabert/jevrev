@@ -2,24 +2,32 @@
 //! scanned source through tools.
 
 mod credentials;
+pub mod retry;
 mod tools;
 
 pub use credentials::Credentials;
 
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
+use std::num::NonZeroU64;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::SystemTime;
 
 use anyhow::{Context, anyhow, bail};
-use reqwest_retry::RetryTransientMiddleware;
-use reqwest_retry::policies::ExponentialBackoff;
-use rig_agent::AgentBuilder;
-use rig_agent::handlers::Handlers;
+use rig_agent::run::{
+    AgentRun, AgentRunStep, InvalidToolCallAction, ModelTurn, ModelTurnOutcome, PendingToolCall,
+    RetryRequest, TurnPolicy,
+};
+use rig_agent::tool::ToolSet;
 use rig_core::DynModel;
+use rig_core::ErrorReport;
 use rig_core::catalog::{Connector, ModelSpec, SignIn, Transport};
 use rig_core::client::signed_in::SignedInModel;
-use rig_core::effect::{HandlerKey, model_key};
+use rig_core::completion::{
+    AssistantContent, CompletionRequest, CompletionResponse, GenerationOptions,
+};
+use rig_core::effect::{Family, family};
 use rig_core::http_client::DynHttpClient;
 use rig_core::operation::Completion;
 use rig_core::providers::auth::{DeviceCodeHandler, DeviceCodePrompt, FileTokenStore};
@@ -29,19 +37,22 @@ use rig_core::providers::chatgpt::{
 };
 use rig_core::providers::registry::{ConnectError, ProviderId};
 use rig_core::serve::ErasedHandler;
+use rig_core::serve::adapters::ModelAdapter;
+use rig_core::serve::serve_inline;
+use rig_core::tool::ToolContext;
 
 use crate::Error;
 use crate::files::Source;
 use crate::session::{Review, Session};
-use tools::{
-    ConfirmFinding, FinishReview, GlobSource, GrepSource, Judging, ReadSource, RejectFinding, Tree,
-};
+use retry::{RetryPolicy, Verdict};
+use tools::{ConfirmFinding, GlobSource, GrepSource, Judging, ReadSource, RejectFinding, Tree};
 
-const MAX_RETRIES: u32 = 3;
 /// Most model turns a verification may take for each finding it judges.
 const TURNS_PER_FINDING: usize = 10;
 /// Most tokens each model reply may take.
 const MAX_TOKENS: u64 = 8192;
+/// Most times in a run the model may call a tool it does not have, each answered with its tools.
+const MAX_INVALID_TOOL_CALLS: usize = 3;
 
 const PREAMBLE: &str = "\
 You judge the findings of jev, which checked the scanned source against rules. Each finding \
@@ -49,8 +60,8 @@ names a file of the scanned source by its path from the source's top, the lines 
 what the rule flags, and the rule's examples of code that breaks it (violation) and that keeps \
 it (accepted). Read the scanned source with read_source, grep_source and glob_source.
 
-1. Confirm or reject each finding, with one sentence why.
-2. Then finish the review.";
+Confirm or reject each finding, with one sentence why. Once every finding has a verdict, reply \
+with one line saying so, and call no tool.";
 
 /// The model that judges the findings, as rig's catalog names it: `vendor/model`, such as
 /// `anthropic/claude-opus-5-5`, `llamacpp/qwen3` or `chatgpt/gpt-6.2-sol`.
@@ -87,34 +98,22 @@ impl std::fmt::Display for ModelReference {
 /// The model that judges a review's findings.
 #[derive(Clone)]
 pub struct Verifier {
-    model: VerifyModel,
+    /// The model, as an effect handler.
+    handler: ErasedHandler,
+    /// The options sent with each request. A catalog model gets the catalog's defaults, and
+    /// those cache the prompt when the model supports caching.
+    options: GenerationOptions,
+    retry: RetryPolicy,
 }
 
-#[derive(Clone)]
-enum VerifyModel {
-    Model(DynModel<Completion>),
-    Connected {
-        key: HandlerKey,
-        handler: ErasedHandler,
-    },
-}
-
-/// The HTTP client every provider is reached through: retrying transient failures.
+/// The HTTP client every provider is reached through. It does not retry failed requests.
+/// `Verifier::verify` retries failed model calls itself.
 fn http_client() -> Result<DynHttpClient, Error> {
     let http = reqwest::Client::builder()
         .user_agent(format!("{}/{}", crate::APP_NAME, crate::APP_VERSION))
         .build()
         .context("HTTP")?;
-    let policy = ExponentialBackoff::builder()
-        .retry_bounds(Duration::from_millis(500), Duration::from_secs(5))
-        .build_with_max_retries(MAX_RETRIES);
-    Ok(DynHttpClient::new(
-        rig_reqwest::ReqwestMiddlewareClient::from(
-            reqwest_middleware::ClientBuilder::new(http)
-                .with(RetryTransientMiddleware::new_with_policy(policy))
-                .build(),
-        ),
-    ))
+    Ok(DynHttpClient::new(rig_reqwest::ReqwestClient::from(http)))
 }
 
 /// The ChatGPT authenticator over the sign-in kept in `dir`; it signs in afresh only when
@@ -169,8 +168,8 @@ pub async fn chatgpt_login(credentials: &Credentials, device_code: bool) -> Resu
     Ok(())
 }
 
-/// Signs out of ChatGPT: revokes the sign-in kept in `credentials` and deletes it. Whether
-/// there was one to sign out of.
+/// Signs out of ChatGPT: revokes the sign-in kept in `credentials` and deletes it. Returns
+/// false when there was no sign-in.
 pub async fn chatgpt_logout(credentials: &Credentials) -> Result<bool, Error> {
     let http = http_client()?;
     match chatgpt_authenticator(credentials.dir(), false)
@@ -250,63 +249,186 @@ impl Verifier {
             .connect(&text)
             .map_err(|e| connect_error(reference, e))?;
         Ok(Verifier {
-            model: VerifyModel::Connected {
-                key: model_key(spec.provider.vendor()),
-                handler,
-            },
-        })
-    }
-
-    /// The agent's builder, over this verifier's model.
-    fn agent(&self) -> Result<AgentBuilder, Error> {
-        Ok(match &self.model {
-            VerifyModel::Model(model) => AgentBuilder::new(model.clone()),
-            VerifyModel::Connected { key, handler } => {
-                let handlers = Handlers::default();
-                handlers
-                    .register_erased(key.clone(), handler.clone())
-                    .map_err(|e| anyhow!("{e}"))?;
-                AgentBuilder::over_handlers(handlers, crate::APP_NAME, key.clone())
-            }
+            handler,
+            options: spec.default_options(None),
+            retry: RetryPolicy::default(),
         })
     }
 
     pub fn from_model(model: impl Into<DynModel<Completion>>) -> Verifier {
         Verifier {
-            model: VerifyModel::Model(model.into()),
+            handler: ErasedHandler::new(ModelAdapter::new("verify", model.into())),
+            options: GenerationOptions::default(),
+            retry: RetryPolicy::default(),
         }
     }
 
-    /// Each verdict is saved as the model gives it, so a failed run keeps the verdicts it got.
+    /// This verifier, retrying failed model calls under `retry`.
+    pub fn with_retry(self, retry: RetryPolicy) -> Verifier {
+        Verifier { retry, ..self }
+    }
+
+    /// Drives rig's run of the verifying model, saving it to `session` after each model turn
+    /// and each batch of tool calls, so a failed verification carries on where it stopped. A
+    /// failed model call is sent again, unchanged, as long as `self.retry` says. Each verdict
+    /// is saved as the model gives it.
     pub async fn verify(&self, session: &Session, source: &impl Source) -> Result<Review, Error> {
         let review = scanned(session)?;
         let pending = review.pending();
-        if pending > 0 {
-            let tree = Arc::new(Tree::read(source).await?);
-            let judging = Arc::new(Judging::new(session.clone()));
-            let agent = self
-                .agent()?
-                .preamble(PREAMBLE)
-                .max_tokens(MAX_TOKENS)
-                .tool(ReadSource::new(tree.clone()))
-                .tool(GrepSource::new(tree.clone()))
-                .tool(GlobSource::new(tree))
-                .tool(ConfirmFinding::new(judging.clone()))
-                .tool(RejectFinding::new(judging.clone()))
-                .tool(FinishReview::new(judging.clone()))
-                .build();
-            agent
-                .prompt(brief(&review))
-                .max_turns(pending * TURNS_PER_FINDING + TURNS_PER_FINDING)
-                .tool_concurrency(1)
-                .await
-                .map_err(|e| anyhow!("verify: {e}"))?;
-            if !judging.is_finished() {
-                bail!("verify: the model ended without finishing the review");
+        if pending == 0 {
+            return Ok(review);
+        }
+        let tree = Arc::new(Tree::read(source).await?);
+        let judging = Arc::new(Judging::new(session.clone()));
+        let mut tools = ToolSet::default();
+        tools.add_tool(ReadSource::new(tree.clone()));
+        tools.add_tool(GrepSource::new(tree.clone()));
+        tools.add_tool(GlobSource::new(tree));
+        tools.add_tool(ConfirmFinding::new(judging.clone()));
+        tools.add_tool(RejectFinding::new(judging));
+        let definitions = tools.tool_definitions();
+        let names: BTreeSet<String> = definitions.iter().map(|d| d.name.to_string()).collect();
+
+        let mut run = match session.verify_run() {
+            Ok(Some(run)) if !run.is_done() => run,
+            saved => {
+                if let Err(e) = saved {
+                    eprintln!("verify: {e:#}; starting the verification over");
+                }
+                AgentRun::new(brief(&review))
+                    .max_turns(pending * TURNS_PER_FINDING + TURNS_PER_FINDING)
+                    .max_invalid_tool_call_retries(MAX_INVALID_TOOL_CALLS)
+            }
+        };
+        let mut retries = 0;
+        loop {
+            match run.next_step().map_err(|e| anyhow!("verify: {e}"))? {
+                AgentRunStep::CallModel {
+                    prompt, history, ..
+                } => {
+                    let request = CompletionRequest::new(prompt)
+                        .messages(history)
+                        .preamble(PREAMBLE)
+                        .tools(definitions.clone())
+                        .max_tokens(MAX_TOKENS)
+                        .options(self.options.clone());
+                    let response = match self.complete(request).await {
+                        Ok(response) => response,
+                        Err(report) => {
+                            match self.retry.verdict(&report, retries, SystemTime::now()) {
+                                Verdict::Retry(wait) => {
+                                    retries += 1;
+                                    eprintln!(
+                                        "verify: {report}; retrying in {}s (retry {retries}/{})",
+                                        wait.as_secs_f64().ceil(),
+                                        self.retry.max_retries
+                                    );
+                                    tokio::time::sleep(wait).await;
+                                    // The run re-emits the same model call.
+                                    continue;
+                                }
+                                Verdict::GaveUp(why) => bail!("verify: {report}; giving up: {why}"),
+                                Verdict::Final => bail!("verify: {report}"),
+                            }
+                        }
+                    };
+                    retries = 0;
+                    let answered = !response
+                        .choice
+                        .iter()
+                        .any(|content| matches!(content, AssistantContent::ToolCall(_)));
+                    let policy = TurnPolicy::new(names.clone(), None, None)
+                        .map_err(|e| anyhow!("verify: {e}"))?;
+                    let mut outcome = run
+                        .model_response(ModelTurn::from_policy(&response, policy))
+                        .map_err(|e| anyhow!("verify: {e}"))?;
+                    while let ModelTurnOutcome::NeedsResolution(context) = outcome {
+                        let feedback = format!(
+                            "There is no tool named `{}`. Your tools are: {}.",
+                            context.tool_name,
+                            names
+                                .iter()
+                                .map(|name| format!("`{name}`"))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        );
+                        outcome = run
+                            .resolve_invalid_tool_call(InvalidToolCallAction::retry(feedback))
+                            .map_err(|e| anyhow!("verify: {e}"))?;
+                    }
+                    if answered {
+                        let left = unjudged(&scanned(session)?);
+                        if !left.is_empty() {
+                            run.retry_model_turn(RetryRequest::Feedback(format!(
+                                "Findings without a verdict: {}. Confirm or reject each.",
+                                listed(&left)
+                            )))
+                            .map_err(|e| anyhow!("verify: {e}"))?;
+                        }
+                    }
+                    session.save_verify_run(&run)?;
+                }
+                AgentRunStep::CallTools { calls } => {
+                    for call in calls {
+                        let answer = match call {
+                            PendingToolCall::Execute(call) => {
+                                let args = call.arguments().to_string();
+                                let mut context = ToolContext::new();
+                                let result = tools.execute(call.name(), args, &mut context).await;
+                                call.answer(result)
+                            }
+                            PendingToolCall::Malformed(call) => call.answer(None),
+                            other => bail!(
+                                "verify: a tool call rig does not say how to answer: {other:?}"
+                            ),
+                        };
+                        run.answer(answer).map_err(|e| anyhow!("verify: {e}"))?;
+                    }
+                    session.save_verify_run(&run)?;
+                }
+                AgentRunStep::Done(_) => break,
             }
         }
-        scanned(session)
+        let review = scanned(session)?;
+        let left = unjudged(&review);
+        if !left.is_empty() {
+            bail!(
+                "verify: the model ended with findings without a verdict: {}",
+                listed(&left)
+            );
+        }
+        Ok(review)
     }
+
+    /// The model's reply to `request`, or rig's report of why there is none.
+    async fn complete(
+        &self,
+        request: CompletionRequest,
+    ) -> Result<CompletionResponse, Box<ErrorReport>> {
+        let kind = family::Completion::wrap(request)?;
+        Ok(family::Completion::unwrap(
+            serve_inline(&self.handler, kind).await?,
+        )?)
+    }
+}
+
+/// The indexes of the findings of `review` without a verdict.
+fn unjudged(review: &Review) -> Vec<NonZeroU64> {
+    review
+        .findings
+        .iter()
+        .filter(|f| f.judgment.is_none())
+        .map(|f| f.index)
+        .collect()
+}
+
+/// `indexes` as a comma-separated list.
+fn listed(indexes: &[NonZeroU64]) -> String {
+    indexes
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn connect_error(reference: &ModelReference, error: ConnectError) -> Error {

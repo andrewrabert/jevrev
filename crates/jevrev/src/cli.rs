@@ -23,8 +23,7 @@ use crate::jev::{
     api::{ApiKey, BaseUrl, Model, Timeout},
     cache::{Cache, CacheFile},
 };
-use crate::rules::RuleSet;
-use crate::scan::{self, Changes, Concurrency, ScanError, ScanScope};
+use crate::scan::{self, Concurrency, Coverage, ScanError, ScanScope};
 use crate::session::{
     GitRequest, GitSource, GithubRequest, GithubSelection, Header, LocalSelection, Request,
     Resolved, Review, SavedSource, Session, SessionId, Sessions, Source, Verdict, Verification,
@@ -103,7 +102,7 @@ enum Command {
         /// File or directory to scan. A directory's regular files are scanned, and symlinks are not followed. Findings are relative to the directory, or to a file's parent directory. A file given here is scanned even when an ignore file matches it
         #[arg(value_name = "PATH")]
         path: PathBuf,
-        /// Leave out every entry .ignore files match, and inside a git repository every entry its .gitignore files, .git/info/exclude or the global excludes file match [default]; the last of --ignore and --no-ignore wins
+        /// Leave out what .ignore files match. Inside a git repository, also leave out what .gitignore files, .git/info/exclude and the global excludes file match. This is the default; the last of --ignore and --no-ignore wins
         #[arg(long, overrides_with = "no_ignore")]
         ignore: bool,
         /// Leave nothing out for an ignore file
@@ -127,7 +126,7 @@ enum Command {
         #[arg(long, value_name = "DIFF", value_parser = GitDiffSpec::parse)]
         diff: Option<GitDiffSpec>,
         /// Also write the scanned tree into OUT before jev is asked anything: every file, symlink and directory, as a checkout without .git. OUT must be empty or not exist
-        #[arg(long, value_name = "OUT")]
+        #[arg(long, value_name = "OUT", conflicts_with = "show_selection")]
         checkout: Option<PathBuf>,
         #[command(flatten)]
         scan: ScanArgs,
@@ -154,7 +153,7 @@ enum Command {
         #[arg(long, value_name = "N", value_parser = parse_positive)]
         pr: Option<NonZeroU64>,
         /// Also write the scanned tree into OUT before jev is asked anything: every file, symlink and directory, as a checkout without .git. OUT must be empty or not exist
-        #[arg(long, value_name = "OUT")]
+        #[arg(long, value_name = "OUT", conflicts_with = "show_selection")]
         checkout: Option<PathBuf>,
         #[command(flatten)]
         scan: ScanArgs,
@@ -217,6 +216,9 @@ struct ScanArgs {
     /// Leave out files PATTERN matches, in gitignore syntax relative to the source; repeat for more patterns; wins over --include
     #[arg(short = 'e', long, value_name = "PATTERN", action = clap::ArgAction::Append)]
     exclude: Vec<String>,
+    /// Print each file the scan would review and the rule sets that select it, and exit; no session is started, and neither jev nor the model is asked
+    #[arg(long)]
+    show_selection: bool,
     #[command(flatten)]
     run: RunArgs,
 }
@@ -455,12 +457,91 @@ fn scan_error(error: ScanError) -> Error {
     }
 }
 
-/// Starts a session of `request` and runs it.
+/// What a scan command asks for, as its flags gave it.
+enum Scanning<'a> {
+    /// `scan`.
+    Disk { path: PathBuf, no_ignore: bool },
+    /// `scan-git`, and the directory its --checkout writes.
+    Git {
+        repository: PathBuf,
+        selection: GitRequest,
+        checkout: Option<&'a Path>,
+    },
+    /// `scan-github`, the token it fetches with, and the directory its --checkout writes.
+    Github {
+        repo: GithubRepo,
+        selection: GithubRequest,
+        token: &'a Token,
+        checkout: Option<&'a Path>,
+    },
+}
+
+impl Scanning<'_> {
+    /// The request a session saves for this scan.
+    fn request(&self) -> Request {
+        match self {
+            Scanning::Disk { path, no_ignore } => Request::Disk {
+                path: path.clone(),
+                no_ignore: *no_ignore,
+            },
+            Scanning::Git {
+                repository,
+                selection,
+                ..
+            } => Request::Git {
+                repository: repository.clone(),
+                selection: selection.clone(),
+            },
+            Scanning::Github {
+                repo, selection, ..
+            } => Request::Github {
+                repo: repo.clone(),
+                selection: selection.clone(),
+            },
+        }
+    }
+
+    /// Resolves the source now. For --checkout, also returns the commit's files and the
+    /// directory to write them to.
+    async fn resolve(&self) -> Result<(ResolvedSource, Option<(GitFiles, &Path)>), Error> {
+        let (resolved, checkout) = match self {
+            Scanning::Disk { path, no_ignore } => {
+                let (name, disk) = disk_source(path, *no_ignore)?;
+                return Ok((ResolvedSource::Disk { name, disk }, None));
+            }
+            Scanning::Git {
+                repository,
+                selection,
+                checkout,
+            } => (resolve_git(repository, selection)?, *checkout),
+            Scanning::Github {
+                repo,
+                selection,
+                token,
+                checkout,
+            } => (resolve_github(repo, selection, token).await?, *checkout),
+        };
+        let (source, untracked, commits) = resolved;
+        let checkout = checkout.map(|out| {
+            let files = GitFiles {
+                commits: commits.clone(),
+                id: scanned_commit(&source),
+            };
+            (files, out)
+        });
+        let source = ResolvedSource::Git {
+            source,
+            untracked,
+            commits,
+        };
+        Ok((source, checkout))
+    }
+}
+
+/// Starts a session of `scanning` and runs it.
 async fn start(
     scan: ScanArgs,
-    request: Request,
-    checkout: Option<&Path>,
-    github_token: Option<&Token>,
+    scanning: Scanning<'_>,
     environment: &Environment,
 ) -> Result<u8, Error> {
     let rules: Vec<PathBuf> = if scan.rules.is_empty() {
@@ -475,20 +556,35 @@ async fn start(
     if rules.is_empty() {
         bail!("Give --rules or set {RULES}.");
     }
+    let scope = ScanScope {
+        include: scan.include,
+        exclude: scan.exclude,
+    };
+    let rule_files = scan::read_rule_files(&rules).map_err(scan_error)?;
+    let rule_sets = scan::parse_rule_files(&rule_files).map_err(scan_error)?;
+    let (source, checkout) = scanning.resolve().await?;
+    let (files, coverage, name) = source.open()?;
+    let selection = scan::select(&rule_sets, &files, &scope, &coverage)
+        .await
+        .map_err(scan_error)?;
+    if scan.show_selection {
+        write!(std::io::stdout(), "{}", selection_listing(&selection)?)?;
+        return Ok(EXIT_CLEAN);
+    }
     let run = scan.run.resolve(environment);
     if run.api_key.is_none() {
         bail!("Give --api-key or set {API_KEY}.");
     }
     let (verification, verifier) = scan.run.verify.verifier(environment)?;
-    if let Some(out) = checkout {
+    if let Some((_, out)) = &checkout {
         checkout_dir(out)?;
     }
     let header = Header {
         created: jiff::Timestamp::now(),
-        request,
+        request: scanning.request(),
         rules,
-        include: scan.include,
-        exclude: scan.exclude,
+        include: scope.include,
+        exclude: scope.exclude,
         jev_model: scan
             .model
             .or_else(|| environment.model.clone())
@@ -499,9 +595,24 @@ async fn start(
     };
     let session = Sessions::in_data_dir()?.create(&header)?;
     eprintln!("session {}", session.id());
-    proceed(&session, &header, &run, &verifier, checkout, github_token)
+    let ran = async {
+        session.save_rules(&rule_files)?;
+        source.save(&session)?;
+        if let Some((git, out)) = &checkout {
+            write_checkout(git, out)?;
+        }
+        proceed(
+            &session,
+            &header.jev_model,
+            &run,
+            &verifier,
+            selection,
+            &coverage,
+            &name,
+        )
         .await
-        .with_context(|| resume_hint(session.id()))
+    };
+    ran.await.with_context(|| resume_hint(session.id()))
 }
 
 /// Goes on with session `id` where it stopped.
@@ -518,16 +629,44 @@ async fn resume(
         session.set_verification(&verification)?;
         header.verification = verification;
     }
-    proceed(
-        &session,
-        &header,
-        &run.resolve(environment),
-        &verifier,
-        None,
-        github_token,
-    )
-    .await
-    .with_context(|| resume_hint(id))
+    let ran = async {
+        let rule_files = match session.rules()? {
+            Some(files) => files,
+            None => {
+                let files = scan::read_rule_files(&header.rules).map_err(scan_error)?;
+                session.save_rules(&files)?;
+                files
+            }
+        };
+        let rule_sets = scan::parse_rule_files(&rule_files).map_err(scan_error)?;
+        let source = match session.resolved()? {
+            Some(saved) => ResolvedSource::saved(saved, &header.request)?,
+            None => {
+                let source = ResolvedSource::resolve(&header.request, github_token).await?;
+                source.save(&session)?;
+                source
+            }
+        };
+        let (files, coverage, name) = source.open()?;
+        let scope = ScanScope {
+            include: header.include.clone(),
+            exclude: header.exclude.clone(),
+        };
+        let selection = scan::select(&rule_sets, &files, &scope, &coverage)
+            .await
+            .map_err(scan_error)?;
+        proceed(
+            &session,
+            &header.jev_model,
+            &run.resolve(environment),
+            &verifier,
+            selection,
+            &coverage,
+            &name,
+        )
+        .await
+    };
+    ran.await.with_context(|| resume_hint(id))
 }
 
 fn resume_hint(id: SessionId) -> String {
@@ -537,124 +676,184 @@ fn resume_hint(id: SessionId) -> String {
     )
 }
 
-/// Runs `session` from where it stopped: saves its rule sets, resolves and saves its source,
-/// asks jev what it has no answer to, has `verifier` judge every finding without a verdict, and
-/// prints the review.
+/// Runs the rest of `session` and prints its review. Jev is asked about `selection` only when
+/// the session holds no findings yet. Then `verifier` judges each finding that has no verdict.
 async fn proceed(
     session: &Session,
-    header: &Header,
+    jev_model: &str,
     run: &Run,
     verifier: &Verifier,
-    checkout: Option<&Path>,
-    github_token: Option<&Token>,
+    selection: scan::Selection<'_, ScannedFiles>,
+    coverage: &Coverage,
+    name: &str,
 ) -> Result<u8, Error> {
-    let rule_files = match session.rules()? {
-        Some(files) => files,
-        None => {
-            let files = scan::read_rule_files(&header.rules).map_err(scan_error)?;
-            session.save_rules(&files)?;
-            files
-        }
-    };
-    let rule_sets = scan::parse_rule_files(&rule_files).map_err(scan_error)?;
-    let (files, changes, name) =
-        scanned_source(session, &header.request, checkout, github_token).await?;
+    let files = selection.source();
     let summary = match session.review()? {
         Some((summary, _)) => summary,
         None => {
-            let client = run.jev_client(session, &header.jev_model)?;
-            let scope = ScanScope {
-                include: header.include.clone(),
-                exclude: header.exclude.clone(),
-            };
-            let (found, summary) = run_jev_scan(
-                &rule_sets,
-                &client,
-                run.concurrency,
-                &files,
-                &scope,
-                changes.as_ref(),
-                &name,
-            )
-            .await?;
+            let client = run.jev_client(session, jev_model)?;
+            let (found, summary) =
+                run_jev_scan(selection, &client, run.concurrency, coverage, name).await?;
             session.save_findings(&found, &summary)?;
             summary
         }
     };
-    let review = verifier.verify(session, &files).await?;
+    let review = verifier.verify(session, files).await?;
     print_review(&review, &summary, run.format, run.quiet)?;
     Ok(exit_status(review.confirmed().len(), run.exit_zero))
 }
 
-/// The files `request` scans, the changes a diff scans, and the source's name; the source is
-/// resolved and saved in `session` the first time, and read from it after.
-async fn scanned_source(
-    session: &Session,
-    request: &Request,
-    checkout: Option<&Path>,
-    github_token: Option<&Token>,
-) -> Result<(ScannedFiles, Option<Changes>, String), Error> {
-    let saved = session.resolved()?;
-    let (source, untracked, commits) = match (request, saved) {
-        (Request::Disk { path, no_ignore }, saved) => {
-            let (name, disk) = disk_source(path, *no_ignore)?;
-            if saved.is_none() {
-                session.save_resolved(&Resolved::Disk { path: name.clone() }, None)?;
+/// The source a scan reads, as resolved: the files on disk, or the commits a revision, a diff or
+/// a pull request names.
+enum ResolvedSource {
+    Disk {
+        name: String,
+        disk: Disk,
+    },
+    Git {
+        source: GitSource,
+        untracked: Vec<String>,
+        commits: Arc<PackedCommits>,
+    },
+}
+
+impl ResolvedSource {
+    /// Resolves `request` now.
+    async fn resolve(
+        request: &Request,
+        github_token: Option<&Token>,
+    ) -> Result<ResolvedSource, Error> {
+        let (source, untracked, commits) = match request {
+            Request::Disk { path, no_ignore } => {
+                let (name, disk) = disk_source(path, *no_ignore)?;
+                return Ok(ResolvedSource::Disk { name, disk });
             }
-            return Ok((ScannedFiles::Disk(disk), None, name));
-        }
-        (
-            _,
-            Some(SavedSource {
-                resolved: Resolved::Git { source, untracked },
-                pack: Some(pack),
-            }),
-        ) => (
-            *source,
-            untracked,
-            Arc::new(PackedCommits::new(Pack::from(pack))?),
-        ),
-        (
-            _,
-            Some(SavedSource {
-                resolved: Resolved::Git { .. },
-                pack: None,
-            }),
-        ) => bail!("the source is resolved, but its commits are not saved"),
-        (
-            _,
-            Some(SavedSource {
-                resolved: Resolved::Disk { .. },
-                ..
-            }),
-        ) => bail!("the source is resolved as files on disk, but the session scans commits"),
-        (
             Request::Git {
                 repository,
                 selection,
-            },
-            None,
-        ) => resolve_git(repository, selection)?,
-        (Request::Github { repo, selection }, None) => {
-            let token = github_token
-                .ok_or_else(|| anyhow!("Give --github-token or set {GITHUB_TOKEN}."))?;
-            resolve_github(repo, selection, token).await?
-        }
-    };
-    if session.resolved()?.is_none() {
-        let resolved = Resolved::Git {
-            source: Box::new(source.clone()),
-            untracked: untracked.clone(),
+            } => resolve_git(repository, selection)?,
+            Request::Github { repo, selection } => {
+                let token = github_token
+                    .ok_or_else(|| anyhow!("Give --github-token or set {GITHUB_TOKEN}."))?;
+                resolve_github(repo, selection, token).await?
+            }
         };
-        session.save_resolved(&resolved, Some(commits.pack().as_bytes()))?;
+        Ok(ResolvedSource::Git {
+            source,
+            untracked,
+            commits,
+        })
     }
-    let (files, changes) = git_source(&source, &untracked, commits)?;
-    write_checkout(&files, checkout)?;
-    Ok((
-        ScannedFiles::Git(files),
-        changes,
-        Source::from(source).name(),
-    ))
+
+    /// The source a session saved for `request`; files on disk are read again, as they are now.
+    fn saved(saved: SavedSource, request: &Request) -> Result<ResolvedSource, Error> {
+        match (request, saved) {
+            (Request::Disk { path, no_ignore }, _) => {
+                let (name, disk) = disk_source(path, *no_ignore)?;
+                Ok(ResolvedSource::Disk { name, disk })
+            }
+            (
+                _,
+                SavedSource {
+                    resolved: Resolved::Git { source, untracked },
+                    pack: Some(pack),
+                },
+            ) => Ok(ResolvedSource::Git {
+                source: *source,
+                untracked,
+                commits: Arc::new(PackedCommits::new(Pack::from(pack))?),
+            }),
+            (
+                _,
+                SavedSource {
+                    resolved: Resolved::Git { .. },
+                    pack: None,
+                },
+            ) => bail!("the source is resolved, but its commits are not saved"),
+            (
+                _,
+                SavedSource {
+                    resolved: Resolved::Disk { .. },
+                    ..
+                },
+            ) => bail!("the source is resolved as files on disk, but the session scans commits"),
+        }
+    }
+
+    /// Saves the source in `session`, with the pack of its commits.
+    fn save(&self, session: &Session) -> Result<(), Error> {
+        match self {
+            ResolvedSource::Disk { name, .. } => {
+                session.save_resolved(&Resolved::Disk { path: name.clone() }, None)
+            }
+            ResolvedSource::Git {
+                source,
+                untracked,
+                commits,
+            } => {
+                let resolved = Resolved::Git {
+                    source: Box::new(source.clone()),
+                    untracked: untracked.clone(),
+                };
+                session.save_resolved(&resolved, Some(commits.pack().as_bytes()))
+            }
+        }
+    }
+
+    /// The files the source holds, what of them the scan covers, and the source's name.
+    fn open(&self) -> Result<(ScannedFiles, Coverage, String), Error> {
+        match self {
+            ResolvedSource::Disk { name, disk } => Ok((
+                ScannedFiles::Disk(disk.clone()),
+                Coverage::Everything,
+                name.clone(),
+            )),
+            ResolvedSource::Git {
+                source,
+                untracked,
+                commits,
+            } => {
+                let (files, coverage) = git_source(source, untracked, commits.clone())?;
+                Ok((
+                    ScannedFiles::Git(files),
+                    coverage,
+                    Source::from(source.clone()).name(),
+                ))
+            }
+        }
+    }
+}
+
+/// `selection` as lines of a file and the rule sets that select it.
+fn selection_listing(selection: &scan::Selection<'_, impl files::Source>) -> Result<String, Error> {
+    let rows: Vec<(String, String)> = selection
+        .files()
+        .map(|(path, sets)| {
+            let sets: Vec<String> = sets
+                .iter()
+                .map(|set| scan::file_name(set))
+                .collect::<Result<_, _>>()?;
+            Ok((path.to_string(), sets.join(" ")))
+        })
+        .collect::<Result<_, Error>>()?;
+    let width = rows.iter().map(|(path, _)| path.len()).max().unwrap_or(0);
+    let mut out = String::new();
+    for (path, sets) in &rows {
+        out.push_str(&format!("{path:<width$}  {sets}\n"));
+    }
+    if !selection.not_text().is_empty() {
+        let names: Vec<String> = selection
+            .not_text()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        out.push_str(&format!(
+            "\n{} files not reviewed, as they are not UTF-8 text: {}\n",
+            names.len(),
+            names.join(", ")
+        ));
+    }
+    Ok(out)
 }
 
 /// The files at `path` on disk, and their name.
@@ -762,19 +961,9 @@ async fn resolve_github(
     ))
 }
 
-/// `untracked` lists the files a diff to disk found untracked; they are left out of the diff
-/// and passed to the scan as untracked.
-fn git_source(
-    source: &GitSource,
-    untracked: &[String],
-    commits: Arc<PackedCommits>,
-) -> Result<(GitFiles, Option<Changes>), Error> {
-    let between = |base: &GitObjectId, head: &GitObjectId, untracked: &[RepoPath]| {
-        let mut diff = commits.changes_between_commits(base, head, scan::DIFF_CONTEXT, 0)?;
-        diff.files.retain(|file| !untracked.contains(&file.path));
-        git_files::changes(diff, untracked)
-    };
-    let (id, changes) = match source {
+/// The commit whose files `source` scans: a revision, or the head of a diff.
+fn scanned_commit(source: &GitSource) -> GitObjectId {
+    match source {
         GitSource::LocalGitDir {
             git: LocalSelection::Rev(GitRev { commit }),
             ..
@@ -782,7 +971,48 @@ fn git_source(
         | GitSource::GithubRepo {
             git: GithubSelection::Rev(GitRev { commit }),
             ..
-        } => (commit.clone(), None),
+        } => commit.clone(),
+        GitSource::LocalGitDir {
+            git: LocalSelection::Diff(GitDiff { head, .. }),
+            ..
+        }
+        | GitSource::GithubRepo {
+            git: GithubSelection::Diff(GitDiff { head, .. }),
+            ..
+        } => head.clone(),
+        GitSource::LocalGitDir {
+            git: LocalSelection::DiffToDisk(GitDiffToDisk { tree, .. }),
+            ..
+        } => tree.clone(),
+        GitSource::GithubRepo {
+            git: GithubSelection::PullRequest(GithubPullRequest { head, .. }),
+            ..
+        } => fetch::object_id(head),
+    }
+}
+
+/// `untracked` lists the files a diff to disk found untracked; they are left out of the diff
+/// and passed to the scan as untracked.
+fn git_source(
+    source: &GitSource,
+    untracked: &[String],
+    commits: Arc<PackedCommits>,
+) -> Result<(GitFiles, Coverage), Error> {
+    let between = |base: &GitObjectId, head: &GitObjectId, untracked: &[RepoPath]| {
+        let mut diff = commits.changes_between_commits(base, head, scan::DIFF_CONTEXT, 0)?;
+        diff.files.retain(|file| !untracked.contains(&file.path));
+        Ok::<_, Error>(Coverage::Changes(git_files::changes(diff, untracked)?))
+    };
+    let id = scanned_commit(source);
+    let coverage = match source {
+        GitSource::LocalGitDir {
+            git: LocalSelection::Rev(_),
+            ..
+        }
+        | GitSource::GithubRepo {
+            git: GithubSelection::Rev(_),
+            ..
+        } => Coverage::Everything,
         GitSource::LocalGitDir {
             git: LocalSelection::Diff(GitDiff { base, head }),
             ..
@@ -790,7 +1020,7 @@ fn git_source(
         | GitSource::GithubRepo {
             git: GithubSelection::Diff(GitDiff { base, head }),
             ..
-        } => (head.clone(), Some(between(base, head, &[])?)),
+        } => between(base, head, &[])?,
         GitSource::LocalGitDir {
             git: LocalSelection::DiffToDisk(GitDiffToDisk { base, tree }),
             ..
@@ -799,33 +1029,27 @@ fn git_source(
                 .iter()
                 .map(|path| RepoPath::new(path))
                 .collect::<Result<Vec<_>, _>>()?;
-            (tree.clone(), Some(between(base, tree, &untracked)?))
+            between(base, tree, &untracked)?
         }
         GitSource::GithubRepo {
             git: GithubSelection::PullRequest(GithubPullRequest { base, head, .. }),
             ..
-        } => {
-            let (base, head) = (fetch::object_id(base), fetch::object_id(head));
-            let changes = between(&base, &head, &[])?;
-            (head, Some(changes))
-        }
+        } => between(&fetch::object_id(base), &fetch::object_id(head), &[])?,
     };
-    Ok((GitFiles { commits, id }, changes))
+    Ok((GitFiles { commits, id }, coverage))
 }
 
-/// Asks jev about every state of `files`; its findings and the scan's summary. Every answer
+/// Asks jev about every state of the files of `selection`; its findings and the scan's summary. Every answer
 /// jev gives is kept in the client's caches, even when the scan fails.
 async fn run_jev_scan(
-    rule_sets: &[(PathBuf, RuleSet)],
+    selection: scan::Selection<'_, impl files::Source>,
     client: &jev::api::Client,
     concurrency: Concurrency,
-    files: &impl files::Source,
-    scope: &ScanScope,
-    changes: Option<&Changes>,
+    coverage: &Coverage,
     name: &str,
 ) -> Result<(Vec<scan::Finding>, String), Error> {
     let run = async {
-        let scanned = scan::scan(rule_sets, files, scope, changes).await?;
+        let scanned = scan::scan(selection, coverage).await?;
         let reviewed = scan::review(&scanned, client, concurrency).await?;
         Ok::<_, ScanError>((scanned, reviewed))
     };
@@ -914,15 +1138,12 @@ fn checkout_dir(out: &Path) -> Result<(), Error> {
     Ok(())
 }
 
-/// Writes the tree `files` reads into `out`, given --checkout.
-fn write_checkout(files: &GitFiles, out: Option<&Path>) -> Result<(), Error> {
-    if let Some(out) = out {
-        files
-            .commits
-            .checkout(&files.id, out)
-            .with_context(|| format!("--checkout: {}", shown(out)))?;
-    }
-    Ok(())
+/// Writes the tree `files` reads into `out`, for --checkout.
+fn write_checkout(files: &GitFiles, out: &Path) -> Result<(), Error> {
+    files
+        .commits
+        .checkout(&files.id, out)
+        .with_context(|| format!("--checkout: {}", shown(out)))
 }
 
 async fn github_selection(
@@ -1044,11 +1265,11 @@ async fn run(cli: Cli) -> Result<u8, Error> {
             if !path.exists() {
                 bail!("{}: no such file or directory", shown(&path));
             }
-            let request = Request::Disk {
+            let scanning = Scanning::Disk {
                 path: absolute(&path)?,
                 no_ignore,
             };
-            start(scan, request, None, None, &environment).await
+            start(scan, scanning, &environment).await
         }
         Command::ScanGit {
             repository,
@@ -1066,11 +1287,12 @@ async fn run(cli: Cli) -> Result<u8, Error> {
                 (None, Some(diff)) => GitRequest::Diff(diff),
                 _ => bail!("scan-git: give one of --rev and --diff"),
             };
-            let request = Request::Git {
+            let scanning = Scanning::Git {
                 repository: absolute(&start_dir)?,
                 selection,
+                checkout: checkout.as_deref(),
             };
-            start(scan, request, checkout.as_deref(), None, &environment).await
+            start(scan, scanning, &environment).await
         }
         Command::ScanGithub {
             github,
@@ -1095,18 +1317,13 @@ async fn run(cli: Cli) -> Result<u8, Error> {
                 (None, None, Some(pr)) => GithubRequest::PullRequest(pr),
                 _ => bail!("scan-github: give at most one of --rev, --diff and --pr"),
             };
-            let request = Request::Github {
+            let scanning = Scanning::Github {
                 repo: GithubRepo::new(client.host().clone(), github),
                 selection,
+                token: &token,
+                checkout: checkout.as_deref(),
             };
-            start(
-                scan,
-                request,
-                checkout.as_deref(),
-                Some(&token),
-                &environment,
-            )
-            .await
+            start(scan, scanning, &environment).await
         }
         Command::Resume {
             session,

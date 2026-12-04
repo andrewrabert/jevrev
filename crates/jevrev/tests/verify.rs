@@ -37,7 +37,7 @@ fn stored(session: &Session) -> Review {
 }
 
 #[tokio::test]
-async fn the_model_judges_every_pending_finding_and_finishes() {
+async fn the_model_judges_every_pending_finding_and_is_told_of_any_it_left() {
     let directory = tempfile::tempdir().unwrap();
     let review = pending_review(directory.path());
     let model = MockCompletionModel::from_turns([
@@ -56,14 +56,13 @@ async fn the_model_judges_every_pending_finding_and_finishes() {
             "confirm_finding",
             json!({"index": 2, "reason": "The except clause passes."}),
         ),
-        MockTurn::tool_call("c4", "finish", json!({})),
+        MockTurn::text("Done."),
         MockTurn::tool_call(
             "c5",
             "reject_finding",
             json!({"index": 4, "reason": "The file does not exist."}),
         ),
-        MockTurn::tool_call("c6", "finish", json!({})),
-        MockTurn::text("Done"),
+        MockTurn::text("Every finding has a verdict."),
     ]);
     let verified = Verifier::from_model(model.clone())
         .verify(&review, &source(directory.path()))
@@ -84,7 +83,7 @@ async fn the_model_judges_every_pending_finding_and_finishes() {
         .iter()
         .map(|request| format!("{request:?}"))
         .collect();
-    assert_eq!(requests.len(), 7);
+    assert_eq!(requests.len(), 6);
     // The brief holds the findings without a verdict only.
     assert!(requests[0].contains(r#"\"index\":2"#), "{}", requests[0]);
     assert!(requests[0].contains(r#"\"index\":4"#), "{}", requests[0]);
@@ -106,8 +105,8 @@ async fn the_model_judges_every_pending_finding_and_finishes() {
     );
 }
 
-#[tokio::test]
-async fn a_model_that_ends_without_finishing_fails_and_keeps_its_verdicts() {
+#[tokio::test(start_paused = true)]
+async fn a_rate_limited_call_is_sent_again_unchanged() {
     let directory = tempfile::tempdir().unwrap();
     let review = pending_review(directory.path());
     let model = MockCompletionModel::from_turns([
@@ -116,19 +115,65 @@ async fn a_model_that_ends_without_finishing_fails_and_keeps_its_verdicts() {
             "confirm_finding",
             json!({"index": 2, "reason": "It passes."}),
         ),
-        MockTurn::text("I am done."),
+        MockTurn::provider_response_error(
+            http::StatusCode::TOO_MANY_REQUESTS,
+            r#"{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}"#,
+            "req_1",
+        ),
+        MockTurn::tool_call(
+            "c2",
+            "reject_finding",
+            json!({"index": 4, "reason": "It does not exist."}),
+        ),
+        MockTurn::text("Done."),
     ]);
-    let error = Verifier::from_model(model)
+    let verified = Verifier::from_model(model.clone())
+        .verify(&review, &source(directory.path()))
+        .await
+        .unwrap();
+    assert_eq!(verified.pending(), 0);
+    let requests = model.requests();
+    assert_eq!(requests.len(), 4);
+    // The retry carries the history the failed call did: nothing is thrown away.
+    assert_eq!(format!("{:?}", requests[1]), format!("{:?}", requests[2]));
+}
+
+#[tokio::test]
+async fn a_failed_verification_carries_on_where_it_stopped() {
+    let directory = tempfile::tempdir().unwrap();
+    let review = pending_review(directory.path());
+    let failing = MockCompletionModel::from_turns([
+        MockTurn::tool_call(
+            "c1",
+            "confirm_finding",
+            json!({"index": 2, "reason": "It passes."}),
+        ),
+        MockTurn::provider_response_error(http::StatusCode::UNAUTHORIZED, "bad key", "req_1"),
+    ]);
+    Verifier::from_model(failing)
         .verify(&review, &source(directory.path()))
         .await
         .unwrap_err();
-    assert!(
-        format!("{error:#}").contains("without finishing"),
-        "{error:#}"
-    );
     let judged = stored(&review);
     assert_eq!(judged.findings[1].verdict(), Some(Verdict::Confirmed));
     assert_eq!(judged.findings[3].judgment, None);
+
+    let model = MockCompletionModel::from_turns([
+        MockTurn::tool_call(
+            "c2",
+            "reject_finding",
+            json!({"index": 4, "reason": "It does not exist."}),
+        ),
+        MockTurn::text("Done."),
+    ]);
+    let verified = Verifier::from_model(model.clone())
+        .verify(&review, &source(directory.path()))
+        .await
+        .unwrap();
+    assert_eq!(verified.pending(), 0);
+    let first = format!("{:?}", model.requests()[0]);
+    assert!(first.contains("c1"), "{first}");
+    assert!(first.contains("It passes."), "{first}");
 }
 
 #[tokio::test]

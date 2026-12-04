@@ -62,6 +62,15 @@ pub struct ScanScope {
     pub exclude: Vec<String>,
 }
 
+/// What of a source a scan covers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Coverage {
+    /// Every file of the source.
+    Everything,
+    /// The files a diff changes, and the untracked files.
+    Changes(Changes),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Changes {
     pub diff: Diff,
@@ -461,20 +470,21 @@ fn states_of(
     states
 }
 
-pub struct ScanRun<'s, S: Source> {
+/// The files a scan reviews, each with the rule sets that select it.
+pub struct Selection<'s, S: Source> {
     source: &'s S,
     rule_sets: BTreeMap<PathBuf, RuleSet>,
     selection: BTreeMap<File, NonEmpty<PathBuf>>,
     not_text: Vec<SourcePath>,
 }
 
-impl<'s, S: Source> ScanRun<'s, S> {
-    async fn select(
+impl<'s, S: Source> Selection<'s, S> {
+    async fn new(
         rule_sets: &[(PathBuf, RuleSet)],
         source: &'s S,
         scope: &ScanScope,
         candidates: impl Iterator<Item = Result<SourcePath, Error>>,
-    ) -> Result<ScanRun<'s, S>, ScanError> {
+    ) -> Result<Selection<'s, S>, ScanError> {
         let included = if scope.include.is_empty() {
             PathFilter::Any
         } else {
@@ -514,12 +524,27 @@ impl<'s, S: Source> ScanRun<'s, S> {
                 selection.insert(file, selecting);
             }
         }
-        Ok(ScanRun {
+        Ok(Selection {
             source,
             rule_sets,
             selection,
             not_text,
         })
+    }
+
+    /// The source the files are selected from.
+    pub fn source(&self) -> &'s S {
+        self.source
+    }
+
+    /// Each selected file and the rule sets that select it.
+    pub fn files(&self) -> impl Iterator<Item = (&SourcePath, &NonEmpty<PathBuf>)> {
+        self.selection.iter().map(|(file, sets)| (&file.path, sets))
+    }
+
+    /// The files the scope admits that are not UTF-8 text.
+    pub fn not_text(&self) -> &[SourcePath] {
+        &self.not_text
     }
 
     fn scanned(self, states: Vec<State>) -> Scanned {
@@ -537,29 +562,50 @@ impl<'s, S: Source> ScanRun<'s, S> {
     }
 }
 
-pub async fn scan(
-    rule_sets: &[(PathBuf, RuleSet)],
-    source: &impl Source,
-    scope: &ScanScope,
-    changes: Option<&Changes>,
-) -> Result<Scanned, ScanError> {
-    let changed: BTreeMap<&SourcePath, &FileDiff> = changes
-        .iter()
-        .flat_map(|changes| &changes.diff.files)
-        .map(|file_diff| (&file_diff.path, file_diff))
-        .collect();
-    let candidates: Box<dyn Iterator<Item = Result<SourcePath, Error>> + '_> = match changes {
-        None => source.paths(),
-        Some(changes) => Box::new(
-            changed
-                .keys()
-                .copied()
-                .chain(changes.untracked.iter())
+/// The files of `source` that `coverage` covers.
+fn candidates<'a, S: Source>(
+    source: &'a S,
+    coverage: &'a Coverage,
+) -> Box<dyn Iterator<Item = Result<SourcePath, Error>> + 'a> {
+    match coverage {
+        Coverage::Everything => source.paths(),
+        Coverage::Changes(changes) => Box::new(
+            changes
+                .diff
+                .files
+                .iter()
+                .map(|file_diff| &file_diff.path)
+                .chain(&changes.untracked)
                 .cloned()
                 .map(Ok),
         ),
+    }
+}
+
+/// The files of `source` that `coverage` covers, `scope` admits and a rule set selects.
+pub async fn select<'s, S: Source>(
+    rule_sets: &[(PathBuf, RuleSet)],
+    source: &'s S,
+    scope: &ScanScope,
+    coverage: &Coverage,
+) -> Result<Selection<'s, S>, ScanError> {
+    Selection::new(rule_sets, source, scope, candidates(source, coverage)).await
+}
+
+/// The states of every file of `run`, which `select` chose with `coverage`.
+pub async fn scan<S: Source>(
+    run: Selection<'_, S>,
+    coverage: &Coverage,
+) -> Result<Scanned, ScanError> {
+    let changed: BTreeMap<&SourcePath, &FileDiff> = match coverage {
+        Coverage::Everything => BTreeMap::new(),
+        Coverage::Changes(changes) => changes
+            .diff
+            .files
+            .iter()
+            .map(|file_diff| (&file_diff.path, file_diff))
+            .collect(),
     };
-    let run = ScanRun::select(rule_sets, source, scope, candidates).await?;
     let mut states = Vec::new();
     for (file, sets) in &run.selection {
         let text = run
@@ -567,19 +613,24 @@ pub async fn scan(
             .read_text(&file.path)
             .await
             .map_err(|e| Error::from(e).context(file.path.to_string()))?;
-        let added = changes
-            .filter(|_| !changed.contains_key(&file.path))
-            .and_then(|_| FileDiff::added(&file.path, &text));
+        // A file a diff covers without changing it is untracked, so the whole file is added.
+        let added = match coverage {
+            Coverage::Changes(_) if !changed.contains_key(&file.path) => {
+                FileDiff::added(&file.path, &text)
+            }
+            _ => None,
+        };
         let file_diff = changed.get(&file.path).copied().or(added.as_ref());
         states.extend(states_of(file, sets, &text, file_diff));
     }
     Ok(run.scanned(states))
 }
 
-fn file_name(path: &Path) -> String {
+/// The file name of the rule set at `path`.
+pub fn file_name(path: &Path) -> Result<String, Error> {
     path.file_name()
         .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default()
+        .ok_or_else(|| anyhow::anyhow!("{}: a rule set path has no file name", path.display()))
 }
 
 fn ask_failed(state: &State, message: &str) -> String {
@@ -662,7 +713,7 @@ pub async fn review(
     for ((state_index, state, set), result) in asked.iter().zip(results) {
         let answers = match result {
             Err(message) => {
-                failures.push(format!("{}: {message}", file_name(set)));
+                failures.push(format!("{}: {message}", file_name(set)?));
                 continue;
             }
             Ok(answers) => answers,
@@ -685,7 +736,7 @@ pub async fn review(
                 file: FindingFile::try_new(state.file.clone())
                     .with_context(|| format!("a finding's file: {:?}", state.file))?,
                 line_range: state.line_range,
-                rule: RuleId::try_new(format!("{}#{position}", file_name(set)))
+                rule: RuleId::try_new(format!("{}#{position}", file_name(set)?))
                     .with_context(|| format!("a rule id of {}", set.display()))?,
                 probability: Probability::try_new(
                     (answer.probability.into_inner() * 100.0).round() / 100.0,

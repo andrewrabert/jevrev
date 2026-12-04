@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, anyhow, bail};
 use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
+use rig_agent::run::AgentRun;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -372,6 +373,9 @@ const PACK: TableDefinition<(), &[u8]> = TableDefinition::new("pack");
 const SUMMARY: TableDefinition<(), &str> = TableDefinition::new("summary");
 const FINDINGS: TableDefinition<u64, &[u8]> = TableDefinition::new("findings");
 const VERDICTS: TableDefinition<u64, &[u8]> = TableDefinition::new("verdicts");
+/// The verifying model's run, saved as rig's JSON. The JSON keeps each provider response as the
+/// provider sent it.
+const VERIFY_RUN: TableDefinition<(), &str> = TableDefinition::new("verify_run");
 
 /// The directory of every session.
 #[derive(Debug, Clone)]
@@ -680,6 +684,24 @@ impl Session {
                 .map_err(|e| stored(e.into()))?;
         }
         write.commit().map_err(|e| stored(e.into()))
+    }
+
+    /// The verifying model's run as last saved, to carry on from where it stopped.
+    pub fn verify_run(&self) -> Result<Option<AgentRun>, Error> {
+        self.read(|read| {
+            one(read, VERIFY_RUN, |json| {
+                serde_json::from_str(json).context("the saved verification run does not load")
+            })
+        })
+    }
+
+    /// Saves `run` as the verifying model's run, in place of the one saved before.
+    pub fn save_verify_run(&self, run: &AgentRun) -> Result<(), Error> {
+        let json = serde_json::to_string(run).context("the verification run does not encode")?;
+        self.write(|write| {
+            write.open_table(VERIFY_RUN)?.insert((), json.as_str())?;
+            Ok(())
+        })
     }
 
     /// How far the session has gone.
