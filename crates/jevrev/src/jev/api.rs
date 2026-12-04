@@ -1,17 +1,17 @@
 use anyhow::{Context, anyhow, bail};
 use std::ffi::OsStr;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use indexmap::IndexMap;
 use reqwest_middleware::ClientWithMiddleware;
-use reqwest_retry::RetryTransientMiddleware;
-use reqwest_retry::policies::ExponentialBackoff;
+use rig_core::ProviderResponseError;
+use rig_core::error::ErrorReport;
 
 use crate::Error;
 use crate::jev::ask::{Criteria, Instructions};
 use crate::jev::cache::{Cache, CacheKey};
+use crate::retry::{RetryPolicy, Verdict};
 
-const MAX_RETRIES: u32 = 2;
 const MAX_ERROR_BODY_LENGTH: usize = 200;
 
 #[derive(Clone, PartialEq, Eq)]
@@ -135,6 +135,17 @@ pub struct Client {
     url: url::Url,
     model: Model,
     caches: Vec<Cache>,
+    retry: RetryPolicy,
+}
+
+/// Why a request to jev got no answer.
+enum Failure {
+    /// jev answered with an error status, as rig reports it.
+    Status(Box<ErrorReport>, String),
+    /// The request did not get a response.
+    Transport(reqwest_middleware::Error),
+    /// The response did not read or decode.
+    Response(String),
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
@@ -274,11 +285,7 @@ impl Client {
             builder = builder.connect_timeout(timeout).read_timeout(timeout);
         }
         let http = builder.build().with_context(|| "HTTP".to_string())?;
-        let policy = ExponentialBackoff::builder()
-            .retry_bounds(Duration::from_millis(500), Duration::from_secs(5))
-            .build_with_max_retries(MAX_RETRIES);
-        let mut http = reqwest_middleware::ClientBuilder::new(http)
-            .with(RetryTransientMiddleware::new_with_policy(policy));
+        let mut http = reqwest_middleware::ClientBuilder::new(http);
         if let Some(transport) = transport {
             http = http.with_arc(transport);
         }
@@ -288,7 +295,13 @@ impl Client {
             url: base_url.systemone(),
             model,
             caches,
+            retry: RetryPolicy::default(),
         })
+    }
+
+    #[cfg(test)]
+    fn with_retry(self, retry: RetryPolicy) -> Client {
+        Client { retry, ..self }
     }
 
     pub async fn ask(&self, questions: Questions, state: String) -> Result<NoulAnswers, Error> {
@@ -334,9 +347,46 @@ impl Client {
         first
     }
 
+    /// jev's response to `request`. A failure worth retrying is sent again as long as
+    /// `self.retry` says: a status rig calls retryable, such as 429, after the wait the
+    /// response asks for, or a connection that failed or timed out.
     async fn ask_request(&self, request: &AskRequest) -> Result<SystemOneResponse, Error> {
         let endpoint = format!("POST {}", request.url);
-        let failed = |e: &dyn std::fmt::Display| anyhow!("{endpoint}: {e}");
+        let mut retries = 0;
+        loop {
+            let failure = match self.send(request).await {
+                Ok(response) => return Ok(response),
+                Err(failure) => failure,
+            };
+            let (verdict, message) = match failure {
+                Failure::Status(report, message) => (
+                    self.retry.verdict(&report, retries, SystemTime::now()),
+                    message,
+                ),
+                Failure::Transport(e) if e.is_connect() || e.is_timeout() => {
+                    (self.retry.retry(retries, None), e.to_string())
+                }
+                Failure::Transport(e) => (Verdict::Final, e.to_string()),
+                Failure::Response(message) => (Verdict::Final, message),
+            };
+            match verdict {
+                Verdict::Retry(wait) => {
+                    retries += 1;
+                    eprintln!(
+                        "jev: {endpoint}: {message}; retrying in {:.1}s (retry {retries}/{})",
+                        wait.as_secs_f64(),
+                        self.retry.max_retries
+                    );
+                    tokio::time::sleep(wait).await;
+                }
+                Verdict::GaveUp(why) => bail!("{endpoint}: {message}; giving up: {why}"),
+                Verdict::Final => bail!("{endpoint}: {message}"),
+            }
+        }
+    }
+
+    /// Sends `request` once.
+    async fn send(&self, request: &AskRequest) -> Result<SystemOneResponse, Failure> {
         let response = self
             .http
             .post(request.url.clone())
@@ -346,15 +396,29 @@ impl Client {
             .body(request.body.clone())
             .send()
             .await
-            .map_err(|e| failed(&e))?;
+            .map_err(Failure::Transport)?;
         let status = response.status();
         if !status.is_success() {
-            let body = response.text().await.map_err(|e| failed(&e))?;
-            let body: String = body.trim().chars().take(MAX_ERROR_BODY_LENGTH).collect();
-            return Err(failed(&format!("{status} {body}")));
+            let headers = response.headers().clone();
+            let body = response
+                .text()
+                .await
+                .map_err(|e| Failure::Response(e.to_string()))?;
+            let shown: String = body.trim().chars().take(MAX_ERROR_BODY_LENGTH).collect();
+            let report = rig_core::ProviderError::ProviderResponse(
+                ProviderResponseError::new(status, body).with_headers(Some(headers)),
+            )
+            .report();
+            return Err(Failure::Status(
+                Box::new(report),
+                format!("{status} {shown}"),
+            ));
         }
-        let body = response.bytes().await.map_err(|e| failed(&e))?;
-        serde_json::from_slice(&body).map_err(|e| failed(&e))
+        let body = response
+            .bytes()
+            .await
+            .map_err(|e| Failure::Response(e.to_string()))?;
+        serde_json::from_slice(&body).map_err(|e| Failure::Response(e.to_string()))
     }
 }
 
@@ -584,6 +648,7 @@ mod tests {
     };
     use crate::jev::ask::Instructions;
     use crate::jev::cache::{Cache, CacheFile};
+    use crate::retry::RetryPolicy;
 
     const RESPONSE: &str = r#"{"model": "jev-1.14.0", "answers": {"q1": {"type": "noul", "noul": 0.25}}, "usage": {"input_tokens": 10, "output_tokens": 1}}"#;
 
@@ -895,5 +960,76 @@ mod tests {
         client.finish().unwrap();
         drop(client);
         assert!(entries(dir.path()).is_empty());
+    }
+
+    /// A transport answering each request with the next of `responses`, each a status, a
+    /// retry-after header or none, and a body; it counts the requests.
+    fn scripted(
+        responses: Vec<(u16, Option<&'static str>, &'static str)>,
+    ) -> (Transport, Arc<AtomicUsize>) {
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&requests);
+        let transport = middleware(move |_, _, _| {
+            let n = counted.fetch_add(1, Ordering::SeqCst);
+            let (status, retry_after, body) = responses[n.min(responses.len() - 1)];
+            let mut response = http::Response::builder()
+                .status(status)
+                .header("content-type", "application/json");
+            if let Some(seconds) = retry_after {
+                response = response.header("retry-after", seconds);
+            }
+            let response = response.body(body).expect("a canned response builds");
+            Box::pin(async move { Ok(reqwest::Response::from(response)) })
+        });
+        (Arc::new(transport), requests)
+    }
+
+    const RATE_LIMITED: &str = r#"{"detail":{"error_type":"api_usage_error","message":"Rate limit exceeded. Please retry shortly."}}"#;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_rate_limited_request_is_sent_again_after_the_wait_it_asks() {
+        let (transport, requests) = scripted(vec![
+            (429, Some("3"), RATE_LIMITED),
+            (429, None, RATE_LIMITED),
+            (200, None, RESPONSE),
+        ]);
+        let client = client(&transport, None);
+        let started = tokio::time::Instant::now();
+        assert_eq!(ask(&client, "state").await, answers());
+        assert_eq!(requests.load(Ordering::SeqCst), 3);
+        // 3s asked, then the second retry's backoff: 4s, less at most a quarter.
+        let waited = started.elapsed();
+        assert!(waited >= Duration::from_secs(6), "{waited:?}");
+        assert!(waited <= Duration::from_secs(7), "{waited:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_request_still_rate_limited_after_every_retry_fails() {
+        let (transport, requests) = scripted(vec![(429, None, RATE_LIMITED)]);
+        let client = client(&transport, None).with_retry(RetryPolicy {
+            max_retries: 2,
+            ..RetryPolicy::default()
+        });
+        let error = client.ask(questions(), "state".into()).await.unwrap_err();
+        let error = format!("{error:#}");
+        assert!(error.contains("429 Too Many Requests"), "{error}");
+        assert!(error.contains("giving up"), "{error}");
+        assert_eq!(requests.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_request_too_long_for_jev_is_not_sent_again() {
+        let (transport, requests) = scripted(vec![(
+            400,
+            None,
+            r#"{"detail":{"error_type":"max_tokens_exceeded"}}"#,
+        )]);
+        let client = client(&transport, None);
+        let error = client.ask(questions(), "state".into()).await.unwrap_err();
+        assert!(
+            format!("{error:#}").contains("max_tokens_exceeded"),
+            "{error:#}"
+        );
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
     }
 }

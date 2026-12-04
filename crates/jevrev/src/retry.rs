@@ -1,7 +1,6 @@
-//! When to send a failed model call again. A call is sent again only when rig's `ErrorReport`
-//! calls its failure retryable. The wait is the one the provider asks for. When the provider
-//! asks for none, the wait doubles with each retry. After too many retries, or when the
-//! provider asks for too long a wait, the call fails.
+//! When to send a failed call again. The wait is the one the server asks for. When it asks for
+//! none, the wait doubles with each retry, less a random part so that concurrent calls spread
+//! out. After too many retries, or when the server asks for too long a wait, the call fails.
 
 use std::time::{Duration, SystemTime};
 
@@ -19,7 +18,7 @@ pub enum Verdict {
 }
 
 /// How often and how long a failed call is retried.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RetryPolicy {
     /// Retries of one call in a row before giving up.
     pub max_retries: u32,
@@ -29,6 +28,8 @@ pub struct RetryPolicy {
     pub max_backoff: Duration,
     /// The longest wait a provider may ask for; past it the policy gives up.
     pub max_asked_wait: Duration,
+    /// The most of each wait the policy picks that is randomly taken off, from 0 to 1.
+    pub jitter: f64,
 }
 
 impl Default for RetryPolicy {
@@ -38,6 +39,7 @@ impl Default for RetryPolicy {
             first_backoff: Duration::from_secs(2),
             max_backoff: Duration::from_secs(30),
             max_asked_wait: Duration::from_secs(60),
+            jitter: 0.25,
         }
     }
 }
@@ -52,10 +54,16 @@ impl RetryPolicy {
         {
             return Verdict::Final;
         }
+        self.retry(retries, report.retry_after(now))
+    }
+
+    /// What to do about a failure worth retrying, of a call already retried `retries` times in
+    /// a row, whose server asked to wait `asked`.
+    pub fn retry(&self, retries: u32, asked: Option<Duration>) -> Verdict {
         if retries >= self.max_retries {
             return Verdict::GaveUp(format!("it failed {} times in a row", retries + 1));
         }
-        match report.retry_after(now) {
+        match asked {
             Some(asked) if asked > self.max_asked_wait => Verdict::GaveUp(format!(
                 "the provider asks to wait {}s, more than {}s",
                 asked.as_secs(),
@@ -66,11 +74,14 @@ impl RetryPolicy {
         }
     }
 
-    /// The wait before retry `retries + 1`: doubling from `first_backoff`, up to `max_backoff`.
+    /// The wait before retry `retries + 1`: doubling from `first_backoff`, up to `max_backoff`,
+    /// less a random part of at most `jitter` of it.
     fn backoff(&self, retries: u32) -> Duration {
-        self.first_backoff
+        let wait = self
+            .first_backoff
             .saturating_mul(1 << retries.min(16))
-            .min(self.max_backoff)
+            .min(self.max_backoff);
+        wait.mul_f64(1.0 - self.jitter * fastrand::f64())
     }
 }
 
@@ -106,7 +117,10 @@ mod tests {
 
     #[test]
     fn without_an_asked_wait_the_wait_doubles_up_to_its_most() {
-        let policy = RetryPolicy::default();
+        let policy = RetryPolicy {
+            jitter: 0.0,
+            ..RetryPolicy::default()
+        };
         let now = SystemTime::now();
         let waits: Vec<_> = (0..4)
             .map(|retries| policy.verdict(&rate_limited(None), retries, now))
@@ -117,6 +131,18 @@ mod tests {
             policy.verdict(&rate_limited(None), 4, now),
             Verdict::GaveUp(_)
         ));
+    }
+
+    #[test]
+    fn jitter_takes_at_most_its_part_off_a_wait() {
+        let policy = RetryPolicy::default();
+        for _ in 0..100 {
+            let Verdict::Retry(wait) = policy.retry(0, None) else {
+                panic!("the first retry gives up");
+            };
+            assert!(wait <= Duration::from_secs(2), "{wait:?}");
+            assert!(wait >= Duration::from_millis(1500), "{wait:?}");
+        }
     }
 
     #[test]

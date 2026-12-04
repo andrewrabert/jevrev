@@ -2,7 +2,6 @@
 //! scanned source through tools.
 
 mod credentials;
-pub mod retry;
 mod tools;
 
 pub use credentials::Credentials;
@@ -43,8 +42,8 @@ use rig_core::tool::ToolContext;
 
 use crate::Error;
 use crate::files::Source;
+use crate::retry::{RetryPolicy, Verdict};
 use crate::session::{Review, Session};
-use retry::{RetryPolicy, Verdict};
 use tools::{ConfirmFinding, GlobSource, GrepSource, Judging, ReadSource, RejectFinding, Tree};
 
 /// Most model turns a verification may take for each finding it judges.

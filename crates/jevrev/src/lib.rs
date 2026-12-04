@@ -10,6 +10,7 @@ pub mod languages;
 pub mod lines;
 pub mod non_empty;
 pub mod output;
+pub mod retry;
 pub mod rules;
 pub mod scan;
 pub mod session;
