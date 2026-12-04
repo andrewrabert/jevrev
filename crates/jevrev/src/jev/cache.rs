@@ -9,7 +9,7 @@ use redb::{ConcurrencyMode, Database, ReadableDatabase, ReadableTable, TableDefi
 use sha2::{Digest, Sha256};
 
 use crate::Error;
-use crate::jev::api::{AskRequest, NoulAnswers, Probability, Questions};
+use crate::jev::api::{Model, Probability, Question};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CacheFile(PathBuf);
@@ -28,8 +28,8 @@ impl CacheFile {
     }
 }
 
-const ANSWERS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("ask_response_probabilities");
-
+/// Each noul's probability, under its [`CacheKey`].
+const ANSWERS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("noul_probabilities");
 #[derive(Clone)]
 pub struct Cache {
     db: Arc<Database>,
@@ -42,25 +42,23 @@ struct Writer {
 }
 
 struct Entry {
-    key: [u8; 32],
-    answers: Vec<u8>,
+    key: CacheKey,
+    probability: Vec<u8>,
 }
 
-pub(crate) struct CacheKey<'a> {
-    hash: [u8; 32],
-    questions: &'a Questions,
-}
+/// One noul asked of jev: the URL, the model, the state and the question, without its name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CacheKey([u8; 32]);
 
-impl<'a> CacheKey<'a> {
-    pub(crate) fn new(request: &AskRequest, questions: &'a Questions) -> CacheKey<'a> {
+impl CacheKey {
+    pub(crate) fn new(url: &url::Url, model: &Model, state: &str, question: &Question) -> CacheKey {
+        let question = serde_json::to_string(question).expect("a question serializes");
         let mut hasher = Sha256::new();
-        hasher.update(request.url.as_str());
-        hasher.update([0]);
-        hasher.update(&request.body);
-        CacheKey {
-            hash: hasher.finalize().into(),
-            questions,
+        for field in [url.as_str(), model.as_str(), state, question.as_str()] {
+            hasher.update((field.len() as u64).to_le_bytes());
+            hasher.update(field);
         }
+        CacheKey(hasher.finalize().into())
     }
 }
 
@@ -93,39 +91,44 @@ impl Cache {
         })
     }
 
-    pub(crate) async fn get(&self, key: &CacheKey<'_>) -> Result<Option<NoulAnswers>, Error> {
-        let hash = key.hash;
+    /// The probability cached under each of `keys`, in their order, read in one transaction.
+    pub(crate) async fn get(&self, keys: Vec<CacheKey>) -> Result<Vec<Option<Probability>>, Error> {
         let db = Arc::clone(&self.db);
-        let stored = tokio::task::spawn_blocking(move || -> Result<Option<Vec<u8>>, Error> {
+        let stored = tokio::task::spawn_blocking(move || -> Result<Vec<Option<Vec<u8>>>, Error> {
             let read = db.begin_read()?;
             let table = match read.open_table(ANSWERS) {
                 Ok(table) => table,
-                Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+                Err(redb::TableError::TableDoesNotExist(_)) => return Ok(vec![None; keys.len()]),
                 Err(e) => return Err(e.into()),
             };
-            Ok(table
-                .get(hash.as_slice())?
-                .map(|answers| answers.value().to_vec()))
+            keys.iter()
+                .map(|key| {
+                    Ok(table
+                        .get(key.0.as_slice())?
+                        .map(|probability| probability.value().to_vec()))
+                })
+                .collect()
         })
         .await
         .context("the cache read")?
         .context("the cache read")?;
-        let Some(stored) = stored else {
-            return Ok(None);
-        };
-        let probabilities = postcard::from_bytes::<Vec<Probability>>(&stored)
-            .context("the cache read: a cached answer does not decode")?;
-        NoulAnswers::from_cached(probabilities, key.questions)
-            .map(Some)
-            .context("the cache read")
+        stored
+            .into_iter()
+            .map(|stored| {
+                stored
+                    .map(|stored| postcard::from_bytes::<Probability>(&stored))
+                    .transpose()
+                    .context("the cache read: a cached answer does not decode")
+            })
+            .collect()
     }
 
     /// Fails once the writer has stopped after a failed write; [`Cache::finish`] returns that
     /// write's error.
-    pub(crate) fn put(&self, key: &CacheKey<'_>, answers: &NoulAnswers) -> Result<(), Error> {
+    pub(crate) fn put(&self, key: CacheKey, probability: Probability) -> Result<(), Error> {
         let entry = Entry {
-            key: key.hash,
-            answers: postcard::to_stdvec(&answers.probabilities()).context("the cache write")?,
+            key,
+            probability: postcard::to_stdvec(&probability).context("the cache write")?,
         };
         let writer = self
             .writer
@@ -169,7 +172,7 @@ fn write(db: &Database, received: &Receiver<Entry>) -> Result<(), Error> {
         {
             let mut table = transaction.open_table(ANSWERS)?;
             for entry in &batch {
-                table.insert(entry.key.as_slice(), entry.answers.as_slice())?;
+                table.insert(entry.key.0.as_slice(), entry.probability.as_slice())?;
             }
         }
         transaction.commit()?;

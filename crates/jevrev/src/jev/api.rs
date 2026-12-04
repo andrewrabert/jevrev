@@ -305,34 +305,74 @@ impl Client {
     }
 
     pub async fn ask(&self, questions: Questions, state: String) -> Result<NoulAnswers, Error> {
-        let request = SystemOneRequest {
-            model: self.model.clone(),
-            state,
-            questions,
-        };
-        let ask_request = AskRequest {
-            url: self.url.clone(),
-            body: serde_json::to_string(&request).expect("a request serializes"),
-        };
-        let answers = |response: &SystemOneResponse| {
-            NoulAnswers::try_new(response, &request.questions)
-                .map_err(|e| anyhow!("POST {}: {e}", self.url))
-        };
-        let key = CacheKey::new(&ask_request, &request.questions);
+        let keys: Vec<CacheKey> = questions
+            .0
+            .values()
+            .map(|question| CacheKey::new(&self.url, &self.model, &state, question))
+            .collect();
+        let mut found: Vec<Option<Probability>> = vec![None; keys.len()];
         for (n, cache) in self.caches.iter().enumerate() {
-            if let Some(answers) = cache.get(&key).await? {
-                for earlier in &self.caches[..n] {
-                    earlier.put(&key, &answers)?;
+            let missing: Vec<usize> = (0..keys.len()).filter(|&i| found[i].is_none()).collect();
+            if missing.is_empty() {
+                break;
+            }
+            let cached = cache
+                .get(missing.iter().map(|&i| keys[i]).collect())
+                .await?;
+            for (i, probability) in missing.into_iter().zip(cached) {
+                if let Some(probability) = probability {
+                    for earlier in &self.caches[..n] {
+                        earlier.put(keys[i], probability)?;
+                    }
+                    found[i] = Some(probability);
                 }
-                return Ok(answers);
             }
         }
-        let response = self.ask_request(&ask_request).await?;
-        let answers = answers(&response)?;
-        for cache in &self.caches {
-            cache.put(&key, &answers)?;
+        let missed: IndexMap<String, Question> = questions
+            .0
+            .iter()
+            .zip(&found)
+            .filter(|(_, probability)| probability.is_none())
+            .map(|((name, question), _)| (name.clone(), question.clone()))
+            .collect();
+        if !missed.is_empty() {
+            let request = SystemOneRequest {
+                model: self.model.clone(),
+                state,
+                questions: Questions(missed),
+            };
+            let ask_request = AskRequest {
+                url: self.url.clone(),
+                body: serde_json::to_string(&request).expect("a request serializes"),
+            };
+            let response = self.ask_request(&ask_request).await?;
+            let answers = NoulAnswers::try_new(&response, &request.questions)
+                .map_err(|e| anyhow!("POST {}: {e}", self.url))?;
+            let unanswered = keys
+                .iter()
+                .zip(found.iter_mut())
+                .filter(|(_, probability)| probability.is_none());
+            for ((key, slot), answer) in unanswered.zip(answers.0) {
+                for cache in &self.caches {
+                    cache.put(*key, answer.probability)?;
+                }
+                *slot = Some(answer.probability);
+            }
         }
-        Ok(answers)
+        questions
+            .0
+            .into_keys()
+            .zip(found)
+            .map(|(question, probability)| {
+                let probability = probability
+                    .ok_or_else(|| anyhow!("answers: question {question:?} has no answer"))?;
+                Ok(NoulAnswer {
+                    question,
+                    probability,
+                })
+            })
+            .collect::<Result<_, _>>()
+            .map(NoulAnswers)
     }
 
     /// Writes every answer the caches hold back; the first error, after every cache is done.
@@ -446,35 +486,8 @@ impl NoulAnswers {
             .map(NoulAnswers)
     }
 
-    pub(crate) fn from_cached(
-        probabilities: Vec<Probability>,
-        questions: &Questions,
-    ) -> Result<NoulAnswers, Error> {
-        let count = questions.names().count();
-        if probabilities.len() != count {
-            bail!(
-                "answers: {} probabilities for {count} questions",
-                probabilities.len()
-            );
-        }
-        Ok(NoulAnswers(
-            questions
-                .names()
-                .zip(probabilities)
-                .map(|(name, probability)| NoulAnswer {
-                    question: name.to_string(),
-                    probability,
-                })
-                .collect(),
-        ))
-    }
-
     pub fn iter(&self) -> impl Iterator<Item = &NoulAnswer> {
         self.0.iter()
-    }
-
-    pub(crate) fn probabilities(&self) -> Vec<Probability> {
-        self.0.iter().map(|answer| answer.probability).collect()
     }
 }
 
@@ -647,7 +660,7 @@ mod tests {
         ApiKey, BaseUrl, Client, Model, NoulAnswer, Probability, Question, Questions,
     };
     use crate::jev::ask::Instructions;
-    use crate::jev::cache::{Cache, CacheFile};
+    use crate::jev::cache::{Cache, CacheFile, CacheKey};
     use crate::retry::RetryPolicy;
 
     const RESPONSE: &str = r#"{"model": "jev-1.14.0", "answers": {"q1": {"type": "noul", "noul": 0.25}}, "usage": {"input_tokens": 10, "output_tokens": 1}}"#;
@@ -740,8 +753,7 @@ mod tests {
             .collect()
     }
 
-    const ANSWERS: TableDefinition<&[u8], &[u8]> =
-        TableDefinition::new("ask_response_probabilities");
+    const ANSWERS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("noul_probabilities");
 
     fn database(dir: &Path) -> Database {
         let mut builder = Database::builder();
@@ -851,7 +863,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_entry_with_the_wrong_number_of_answers_is_an_error() {
+    async fn a_cached_probability_out_of_range_is_an_error() {
         let (transport, requests) = serve();
         let dir = tempfile::tempdir().unwrap();
         let first = client(&transport, Some(dir.path()));
@@ -862,7 +874,7 @@ mod tests {
         {
             let db = database(dir.path());
             let write = db.begin_write().unwrap();
-            let two = postcard::to_stdvec(&vec![0.25_f64, 0.5]).unwrap();
+            let two = postcard::to_stdvec(&2.0_f64).unwrap();
             write
                 .open_table(ANSWERS)
                 .unwrap()
@@ -873,10 +885,172 @@ mod tests {
         let second = client(&transport, Some(dir.path()));
         let error = second.ask(questions(), "state".into()).await.unwrap_err();
         assert!(
-            format!("{error:#}").contains("2 probabilities for 1 questions"),
+            format!("{error:#}").contains("does not decode"),
             "{error:#}"
         );
         assert_eq!(requests.load(Ordering::SeqCst), 1);
+    }
+
+    /// A transport answering every question it is asked with 0.25; it keeps each request's
+    /// questions, by name.
+    fn echo() -> (Transport, Arc<std::sync::Mutex<Vec<Vec<String>>>>) {
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let kept = Arc::clone(&asked);
+        let transport = middleware(move |request, _, _| {
+            let body: serde_json::Value =
+                serde_json::from_slice(request.body().unwrap().as_bytes().unwrap()).unwrap();
+            let names: Vec<String> = body["questions"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect();
+            let answers: serde_json::Map<String, serde_json::Value> = names
+                .iter()
+                .map(|name| {
+                    (
+                        name.clone(),
+                        serde_json::json!({"type": "noul", "noul": 0.25}),
+                    )
+                })
+                .collect();
+            kept.lock().unwrap().push(names);
+            let body = serde_json::json!({
+                "model": "jev-1.14.0",
+                "answers": answers,
+                "usage": {"input_tokens": 10, "output_tokens": 1},
+            })
+            .to_string();
+            let response = http::Response::builder()
+                .status(200)
+                .header("content-type", "application/json")
+                .body(body)
+                .expect("a canned response builds");
+            Box::pin(async move { Ok(reqwest::Response::from(response)) })
+        });
+        (Arc::new(transport), asked)
+    }
+
+    /// Questions named by the first of each pair, with the second as their task.
+    fn tasks(questions: &[(&str, &str)]) -> Questions {
+        Questions::try_new(
+            questions
+                .iter()
+                .map(|(name, task)| {
+                    let question = Question::Noul {
+                        instructions: Instructions {
+                            task: (*task).into(),
+                            flags: "flags".into(),
+                        },
+                        criteria: None,
+                    };
+                    (name.to_string(), question)
+                })
+                .collect(),
+        )
+        .unwrap()
+    }
+
+    async fn names(client: &Client, questions: Questions) -> Vec<String> {
+        client
+            .ask(questions, "state".into())
+            .await
+            .unwrap()
+            .iter()
+            .map(|answer| answer.question.clone())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn only_the_uncached_questions_are_asked() {
+        let (transport, asked) = echo();
+        let dir = tempfile::tempdir().unwrap();
+        let first = client(&transport, Some(dir.path()));
+        names(&first, tasks(&[("b", "two")])).await;
+        first.finish().unwrap();
+        drop(first);
+        let client = client(&transport, Some(dir.path()));
+        let answered = names(
+            &client,
+            tasks(&[("a", "one"), ("b", "two"), ("c", "three")]),
+        )
+        .await;
+        assert_eq!(answered, ["a", "b", "c"]);
+        assert_eq!(*asked.lock().unwrap(), [vec!["b"], vec!["a", "c"]]);
+    }
+
+    #[tokio::test]
+    async fn a_renamed_question_is_cached() {
+        let (transport, asked) = echo();
+        let dir = tempfile::tempdir().unwrap();
+        let first = client(&transport, Some(dir.path()));
+        names(&first, tasks(&[("a", "one")])).await;
+        first.finish().unwrap();
+        drop(first);
+        let client = client(&transport, Some(dir.path()));
+        assert_eq!(names(&client, tasks(&[("z", "one")])).await, ["z"]);
+        assert_eq!(asked.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_answer_is_copied_into_the_caches_before_the_one_holding_it() {
+        let (transport, asked) = echo();
+        let (first, second) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let open =
+            |dir: &Path| Cache::open(&CacheFile::try_new(dir.join("cache.redb")).unwrap()).unwrap();
+        let only_second = Client::with_transport(
+            ApiKey::try_new("key").unwrap(),
+            &BaseUrl::try_new("https://jev.test").unwrap(),
+            Model::try_new("fartburger").unwrap(),
+            vec![open(second.path())],
+            Arc::clone(&transport),
+        )
+        .unwrap();
+        names(&only_second, tasks(&[("a", "one")])).await;
+        only_second.finish().unwrap();
+        drop(only_second);
+        let both = Client::with_transport(
+            ApiKey::try_new("key").unwrap(),
+            &BaseUrl::try_new("https://jev.test").unwrap(),
+            Model::try_new("fartburger").unwrap(),
+            vec![open(first.path()), open(second.path())],
+            Arc::clone(&transport),
+        )
+        .unwrap();
+        names(&both, tasks(&[("a", "one"), ("b", "two")])).await;
+        both.finish().unwrap();
+        drop(both);
+        assert_eq!(*asked.lock().unwrap(), [vec!["a"], vec!["b"]]);
+        assert_eq!(entries(first.path()).len(), 2);
+        assert_eq!(entries(second.path()).len(), 2);
+    }
+
+    #[test]
+    fn a_cache_key_is_the_url_model_state_and_question() {
+        let url = url::Url::parse("https://jev.test/a").unwrap();
+        let model = Model::try_new("m").unwrap();
+        let question = |task: &str| Question::Noul {
+            instructions: Instructions {
+                task: task.into(),
+                flags: "f".into(),
+            },
+            criteria: None,
+        };
+        let key = CacheKey::new(&url, &model, "s", &question("t"));
+        assert_eq!(key, CacheKey::new(&url, &model, "s", &question("t")));
+        for other in [
+            CacheKey::new(
+                &url::Url::parse("https://jev.test/b").unwrap(),
+                &model,
+                "s",
+                &question("t"),
+            ),
+            CacheKey::new(&url, &Model::try_new("n").unwrap(), "s", &question("t")),
+            CacheKey::new(&url, &model, "z", &question("t")),
+            CacheKey::new(&url, &model, "s", &question("u")),
+        ] {
+            assert_ne!(key, other);
+        }
     }
 
     #[test]
@@ -885,8 +1059,7 @@ mod tests {
         {
             let db = database(dir.path());
             let write = db.begin_write().unwrap();
-            let other: TableDefinition<u64, u64> =
-                TableDefinition::new("ask_response_probabilities");
+            let other: TableDefinition<u64, u64> = TableDefinition::new("noul_probabilities");
             write.open_table(other).unwrap().insert(1, 2).unwrap();
             write.commit().unwrap();
         }
@@ -897,7 +1070,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_entry_is_the_probabilities_under_the_request_hash() {
+    async fn an_entry_is_the_probability_under_the_noul_hash() {
         let (transport, _) = serve();
         let dir = tempfile::tempdir().unwrap();
         let client = client(&transport, Some(dir.path()));
@@ -906,8 +1079,8 @@ mod tests {
         drop(client);
         let [(key, value)] = entries(dir.path()).try_into().unwrap();
         assert_eq!(key.len(), 32);
-        assert_eq!(postcard::from_bytes::<Vec<f64>>(&value).unwrap(), [0.25]);
-        assert_eq!(value.len(), 1 + 8);
+        assert_eq!(postcard::from_bytes::<f64>(&value).unwrap(), 0.25);
+        assert_eq!(value.len(), 8);
     }
 
     #[test]
