@@ -10,6 +10,7 @@ use rig_core::error::ErrorReport;
 use crate::Error;
 use crate::jev::ask::{Criteria, Instructions};
 use crate::jev::cache::{Cache, CacheKey};
+use crate::jev::throttle::Throttle;
 use crate::retry::{RetryPolicy, Verdict};
 
 const MAX_ERROR_BODY_LENGTH: usize = 200;
@@ -136,12 +137,14 @@ pub struct Client {
     model: Model,
     caches: Vec<Cache>,
     retry: RetryPolicy,
+    /// Shared by this client's clones, so a rate limit on one request slows every request.
+    throttle: std::sync::Arc<Throttle>,
 }
 
 /// Why a request to jev got no answer.
 enum Failure {
     /// jev answered with an error status, as rig reports it.
-    Status(Box<ErrorReport>, String),
+    Status(reqwest::StatusCode, Box<ErrorReport>, String),
     /// The request did not get a response.
     Transport(reqwest_middleware::Error),
     /// The response did not read or decode.
@@ -296,6 +299,7 @@ impl Client {
             model,
             caches,
             retry: RetryPolicy::default(),
+            throttle: Default::default(),
         })
     }
 
@@ -389,20 +393,36 @@ impl Client {
 
     /// jev's response to `request`. A failure worth retrying is sent again as long as
     /// `self.retry` says: a status rig calls retryable, such as 429, after the wait the
-    /// response asks for, or a connection that failed or timed out.
+    /// response asks for, or a connection that failed or timed out. Every attempt waits its turn
+    /// under `self.throttle`, and a 429 or 529 holds every request until its wait is over.
     async fn ask_request(&self, request: &AskRequest) -> Result<SystemOneResponse, Error> {
         let endpoint = format!("POST {}", request.url);
         let mut retries = 0;
         loop {
+            self.throttle.wait().await;
             let failure = match self.send(request).await {
-                Ok(response) => return Ok(response),
+                Ok(response) => {
+                    self.throttle.speed_up();
+                    return Ok(response);
+                }
                 Err(failure) => failure,
             };
             let (verdict, message) = match failure {
-                Failure::Status(report, message) => (
-                    self.retry.verdict(&report, retries, SystemTime::now()),
-                    message,
-                ),
+                Failure::Status(status, report, message) => {
+                    let now = SystemTime::now();
+                    let verdict = self.retry.verdict(&report, retries, now);
+                    if status.as_u16() == 429 || status.as_u16() == 529 {
+                        // Every other request holds off, even when this one is not sent again.
+                        let pause = match verdict {
+                            Verdict::Retry(wait) => wait,
+                            Verdict::GaveUp(_) | Verdict::Final => {
+                                self.retry.pause(retries, report.retry_after(now))
+                            }
+                        };
+                        self.throttle.slow_down(tokio::time::Instant::now(), pause);
+                    }
+                    (verdict, message)
+                }
                 Failure::Transport(e) if e.is_connect() || e.is_timeout() => {
                     (self.retry.retry(retries, None), e.to_string())
                 }
@@ -450,6 +470,7 @@ impl Client {
             )
             .report();
             return Err(Failure::Status(
+                status,
                 Box::new(report),
                 format!("{status} {shown}"),
             ));
@@ -1174,6 +1195,61 @@ mod tests {
         let waited = started.elapsed();
         assert!(waited >= Duration::from_secs(6), "{waited:?}");
         assert!(waited <= Duration::from_secs(7), "{waited:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_rate_limit_on_one_request_holds_the_others_then_spaces_them_out() {
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&sent);
+        let origin = tokio::time::Instant::now();
+        let transport: Transport = Arc::new(middleware(move |_, _, _| {
+            let mut sent = recorded.lock().unwrap();
+            let status = if sent.is_empty() { 429 } else { 200 };
+            sent.push(origin.elapsed());
+            let mut response = http::Response::builder()
+                .status(status)
+                .header("content-type", "application/json");
+            if status == 429 {
+                response = response.header("retry-after", "3");
+            }
+            let body = if status == 429 {
+                RATE_LIMITED
+            } else {
+                RESPONSE
+            };
+            let response = response.body(body).expect("a canned response builds");
+            Box::pin(async move { Ok(reqwest::Response::from(response)) })
+        }));
+        let client = client(&transport, None);
+        let later = |seconds| {
+            let client = client.clone();
+            async move {
+                tokio::time::sleep(Duration::from_secs(seconds)).await;
+                ask(&client, "state").await
+            }
+        };
+        let (first, second, third) = tokio::join!(later(0), later(1), later(2));
+        assert_eq!([first, second, third], [answers(), answers(), answers()]);
+        // The first is refused and asked to wait 3s; the others, started meanwhile, wait with
+        // it, then all three start 100ms apart.
+        let ms = Duration::from_millis;
+        assert_eq!(*sent.lock().unwrap(), [ms(0), ms(3000), ms(3100), ms(3200)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_rate_limited_request_that_gives_up_still_holds_the_others() {
+        let (transport, requests) = scripted(vec![
+            (429, Some("120"), RATE_LIMITED),
+            (200, None, RESPONSE),
+        ]);
+        let client = client(&transport, None);
+        let started = tokio::time::Instant::now();
+        // Asked to wait past the most the policy waits, the first request gives up.
+        assert!(client.ask(questions(), "first".into()).await.is_err());
+        assert_eq!(ask(&client, "second").await, answers());
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+        // The second is held for the most the policy waits, not sent into the rate limit.
+        assert_eq!(started.elapsed(), Duration::from_secs(60));
     }
 
     #[tokio::test(start_paused = true)]

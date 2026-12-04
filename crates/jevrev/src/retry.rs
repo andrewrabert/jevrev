@@ -74,6 +74,16 @@ impl RetryPolicy {
         }
     }
 
+    /// How long every other call should hold off after a call, already retried `retries` times in
+    /// a row, was rate limited and asked to wait `asked`: the wait asked, up to `max_asked_wait`,
+    /// or else the backoff. It holds whether or not this call is sent again.
+    pub fn pause(&self, retries: u32, asked: Option<Duration>) -> Duration {
+        match asked {
+            Some(asked) => asked.min(self.max_asked_wait),
+            None => self.backoff(retries),
+        }
+    }
+
     /// The wait before retry `retries + 1`: doubling from `first_backoff`, up to `max_backoff`,
     /// less a random part of at most `jitter` of it.
     fn backoff(&self, retries: u32) -> Duration {
@@ -113,6 +123,18 @@ mod tests {
             policy.verdict(&rate_limited(Some("120")), 0, now),
             Verdict::GaveUp(_)
         ));
+    }
+
+    #[test]
+    fn the_others_pause_as_long_as_asked_up_to_its_most_or_else_the_backoff() {
+        let policy = RetryPolicy {
+            jitter: 0.0,
+            ..RetryPolicy::default()
+        };
+        let secs = Duration::from_secs;
+        assert_eq!(policy.pause(0, Some(secs(7))), secs(7));
+        assert_eq!(policy.pause(0, Some(secs(120))), secs(60));
+        assert_eq!(policy.pause(4, None), secs(30));
     }
 
     #[test]
