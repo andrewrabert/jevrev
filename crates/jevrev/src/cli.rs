@@ -1380,7 +1380,7 @@ pub async fn main() -> ExitCode {
         .with_target(false)
         .without_time()
         .init();
-    if rustls::crypto::ring::default_provider()
+    if rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
         .is_err()
     {

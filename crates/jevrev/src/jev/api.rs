@@ -718,7 +718,7 @@ mod tests {
     }
 
     fn client(transport: &Transport, cache: Option<&Path>) -> Client {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         Client::with_transport(
             ApiKey::try_new("key").unwrap(),
             &BaseUrl::try_new("https://jev.test").unwrap(),
