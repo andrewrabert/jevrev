@@ -253,6 +253,9 @@ struct RunArgs {
 struct VerifyArgs {
     #[arg(long, value_name = "VENDOR/MODEL", value_parser = OsStringValueParser::new().try_map(verify::ModelReference::try_new), help = format!("Model that judges the findings, as rig names it, such as anthropic/claude-opus-5-5, openai/gpt-5, llamacpp/qwen3 or chatgpt/gpt-6.2-sol; its key and base URL are read from its vendor's own variables, such as ANTHROPIC_API_KEY and OPENAI_BASE_URL, and chatgpt's from the sign-in of auth login when CHATGPT_ACCESS_TOKEN is unset [env: {VERIFY_MODEL}]"))]
     verify_model: Option<verify::ModelReference>,
+    /// Ask no model to judge the findings, and report every finding jev gave that has no rejection
+    #[arg(long, conflicts_with = "verify_model")]
+    skip_verify: bool,
 }
 
 /// How a session runs, resolved from its flags and the environment.
@@ -311,17 +314,26 @@ impl Run {
 }
 
 impl VerifyArgs {
-    fn verifier(&self, environment: &Environment) -> Result<(Verification, Verifier), Error> {
+    /// The model that judges the findings and its connection, or none with --skip-verify.
+    fn verifier(
+        &self,
+        environment: &Environment,
+    ) -> Result<Option<(Verification, Verifier)>, Error> {
+        if self.skip_verify {
+            return Ok(None);
+        }
         let reference = self
             .verify_model
             .as_ref()
             .or(environment.verify_model.as_ref())
-            .ok_or_else(|| anyhow!("Give --verify-model or set {VERIFY_MODEL}."))?;
+            .ok_or_else(|| {
+                anyhow!("Give --verify-model or --skip-verify, or set {VERIFY_MODEL}.")
+            })?;
         let verifier = Verifier::connect(reference, &verify::Credentials::in_config_dir()?)?;
         let verification = Verification {
             model: reference.to_string(),
         };
-        Ok((verification, verifier))
+        Ok(Some((verification, verifier)))
     }
 }
 
@@ -575,7 +587,7 @@ async fn start(
     if run.api_key.is_none() {
         bail!("Give --api-key or set {API_KEY}.");
     }
-    let (verification, verifier) = scan.run.verify.verifier(environment)?;
+    let (verification, verifier) = scan.run.verify.verifier(environment)?.unzip();
     if let Some((_, out)) = &checkout {
         checkout_dir(out)?;
     }
@@ -605,7 +617,7 @@ async fn start(
             &session,
             &header.jev_model,
             &run,
-            &verifier,
+            verifier.as_ref(),
             selection,
             &coverage,
             &name,
@@ -624,9 +636,9 @@ async fn resume(
 ) -> Result<u8, Error> {
     let session = Sessions::in_data_dir()?.open(id)?;
     let mut header = session.header()?;
-    let (verification, verifier) = run.verify.verifier(environment)?;
+    let (verification, verifier) = run.verify.verifier(environment)?.unzip();
     if verification != header.verification {
-        session.set_verification(&verification)?;
+        session.set_verification(verification.as_ref())?;
         header.verification = verification;
     }
     let ran = async {
@@ -659,7 +671,7 @@ async fn resume(
             &session,
             &header.jev_model,
             &run.resolve(environment),
-            &verifier,
+            verifier.as_ref(),
             selection,
             &coverage,
             &name,
@@ -677,12 +689,13 @@ fn resume_hint(id: SessionId) -> String {
 }
 
 /// Runs the rest of `session` and prints its review. Jev is asked about `selection` only when
-/// the session holds no findings yet. Then `verifier` judges each finding that has no verdict.
+/// the session holds no findings yet. Then `verifier`, when there is one, judges each finding that
+/// has no verdict.
 async fn proceed(
     session: &Session,
     jev_model: &str,
     run: &Run,
-    verifier: &Verifier,
+    verifier: Option<&Verifier>,
     selection: scan::Selection<'_, ScannedFiles>,
     coverage: &Coverage,
     name: &str,
@@ -698,9 +711,15 @@ async fn proceed(
             summary
         }
     };
-    let review = verifier.verify(session, files).await?;
-    print_review(&review, &summary, run.format, run.quiet)?;
-    Ok(exit_status(review.confirmed().len(), run.exit_zero))
+    let review = match verifier {
+        Some(verifier) => verifier.verify(session, files).await?,
+        None => match session.review()? {
+            Some((_, review)) => review,
+            None => bail!("the session holds no findings"),
+        },
+    };
+    let reported = print_review(&review, verifier.is_some(), &summary, run.format, run.quiet)?;
+    Ok(exit_status(reported, run.exit_zero))
 }
 
 /// The source a scan reads, as resolved: the files on disk, or the commits a revision, a diff or
@@ -1081,11 +1100,24 @@ async fn run_jev_scan(
     Ok((reviewed.findings, summary))
 }
 
-/// As text, prints the confirmed findings, then the summary and verdict counts unless `quiet`.
-fn print_review(review: &Review, summary: &str, format: Format, quiet: bool) -> Result<(), Error> {
+/// Prints the findings `review` reports: the confirmed ones when `verified`, else every one
+/// not rejected. As text, the summary and verdict counts follow unless `quiet`. Returns how many
+/// findings it reports.
+fn print_review(
+    review: &Review,
+    verified: bool,
+    summary: &str,
+    format: Format,
+    quiet: bool,
+) -> Result<usize, Error> {
+    let reported = if verified {
+        review.confirmed()
+    } else {
+        review.unrejected()
+    };
     match format {
         Format::Text => {
-            let listing = output::findings_listing(review.confirmed());
+            let listing = output::findings_listing(reported.iter().copied());
             anstream::print!("{listing}");
             if !quiet {
                 if !listing.is_empty() {
@@ -1106,16 +1138,16 @@ fn print_review(review: &Review, summary: &str, format: Format, quiet: bool) -> 
         Format::Json => writeln!(std::io::stdout(), "{}", output::review_json(review))?,
         Format::Md => {
             let templates = Templates::new().context("the markdown templates")?;
-            let markdown =
-                output::review_markdown(&templates, review).context("the markdown review")?;
+            let markdown = output::review_markdown(&templates, review, &reported)
+                .context("the markdown review")?;
             writeln!(std::io::stdout(), "{markdown}")?
         }
     }
-    Ok(())
+    Ok(reported.len())
 }
 
-fn exit_status(confirmed: usize, exit_zero: bool) -> u8 {
-    if confirmed > 0 && !exit_zero {
+fn exit_status(reported: usize, exit_zero: bool) -> u8 {
+    if reported > 0 && !exit_zero {
         EXIT_FINDINGS
     } else {
         EXIT_CLEAN
@@ -1228,9 +1260,12 @@ fn cmd_sessions() -> Result<u8, Error> {
     for listed in Sessions::in_data_dir()?.list()? {
         match listed.state {
             Ok((header, stage)) => {
+                let model = header
+                    .verification
+                    .map_or_else(|| "no verify model".to_string(), |v| v.model);
                 out.push_str(&format!(
-                    "{}  {}  {stage}  {}  ({})\n",
-                    listed.id, header.created, header.request, header.verification.model
+                    "{}  {}  {stage}  {}  ({model})\n",
+                    listed.id, header.created, header.request
                 ));
             }
             Err(e) => out.push_str(&format!("{}  {e:#}\n", listed.id)),
@@ -1248,7 +1283,8 @@ fn cmd_show(id: SessionId, format: Format) -> Result<u8, Error> {
             crate::APP_NAME
         );
     };
-    print_review(&review, &summary, format, false)?;
+    let verified = session.header()?.verification.is_some();
+    print_review(&review, verified, &summary, format, false)?;
     Ok(EXIT_CLEAN)
 }
 

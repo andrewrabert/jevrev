@@ -31,7 +31,7 @@ fn review_outputs_equal_the_captured_ones() {
         let expected = |label: &str| read(&directory.join(format!("{name}.{label}")));
         assert_eq!(review_json(&review) + "\n", expected("show-json"), "{name}");
         assert_eq!(
-            review_markdown(&templates, &review).unwrap() + "\n",
+            review_markdown(&templates, &review, &review.confirmed()).unwrap() + "\n",
             expected("show-md"),
             "{name}"
         );

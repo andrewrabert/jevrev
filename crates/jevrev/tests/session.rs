@@ -220,6 +220,24 @@ fn a_resumed_session_records_the_model_it_is_judged_by() {
     let verification = Verification {
         model: "anthropic/claude-opus-5-5".to_string(),
     };
-    session.set_verification(&verification).unwrap();
-    assert_eq!(session.header().unwrap().verification, verification);
+    session.set_verification(Some(&verification)).unwrap();
+    assert_eq!(session.header().unwrap().verification, Some(verification));
+    session.set_verification(None).unwrap();
+    assert_eq!(session.header().unwrap().verification, None);
+}
+
+#[test]
+fn the_unrejected_findings_are_the_confirmed_and_those_without_a_verdict() {
+    let review = pending();
+    let unrejected = review.unrejected();
+    assert_eq!(
+        unrejected.len(),
+        review.count(Verdict::Confirmed) + review.pending()
+    );
+    assert!(review.pending() > 0);
+    assert!(
+        unrejected
+            .iter()
+            .all(|f| f.verdict() != Some(Verdict::Rejected))
+    );
 }

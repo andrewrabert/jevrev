@@ -73,9 +73,9 @@ pub fn header(review: &Review) -> Header {
         include: review.include.clone(),
         exclude: review.exclude.clone(),
         jev_model: "jev-latest".to_string(),
-        verification: Verification {
+        verification: Some(Verification {
             model: "llamacpp/some-model".to_string(),
-        },
+        }),
     }
 }
 

@@ -101,10 +101,14 @@ struct ReviewText<'f> {
     rules: Vec<ReportRule<'f>>,
 }
 
-pub fn review_markdown(templates: &Templates, review: &Review) -> Result<String, minijinja::Error> {
-    let found = review.confirmed();
+/// `review` as markdown: its front matter, then `reported`, the findings of it to list, by rule.
+pub fn review_markdown(
+    templates: &Templates,
+    review: &Review,
+    reported: &[&Finding],
+) -> Result<String, minijinja::Error> {
     templates.review(&ReviewText {
         front_matter: front_matter(review),
-        rules: by_rule(&found),
+        rules: by_rule(reported),
     })
 }

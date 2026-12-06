@@ -128,6 +128,14 @@ impl Review {
             .collect()
     }
 
+    /// The findings no verdict rejects: the confirmed ones and those without a verdict.
+    pub fn unrejected(&self) -> Vec<&Finding> {
+        self.findings
+            .iter()
+            .filter(|f| f.verdict() != Some(Verdict::Rejected))
+            .collect()
+    }
+
     pub fn count(&self, verdict: Verdict) -> usize {
         self.findings
             .iter()
@@ -282,7 +290,8 @@ pub struct Header {
     pub exclude: Vec<String>,
     /// The jev model asked.
     pub jev_model: String,
-    pub verification: Verification,
+    /// The model that judges the findings, or none when the run skips verification.
+    pub verification: Option<Verification>,
 }
 
 /// What a session saves once its source is resolved: the path on disk, or the commits and the
@@ -530,10 +539,11 @@ impl Session {
         self.read(|read| one(read, HEADER, decode)?.ok_or_else(|| anyhow!("no header")))
     }
 
-    /// Records `verification` as the model the session's findings are judged by from now on.
-    pub fn set_verification(&self, verification: &Verification) -> Result<(), Error> {
+    /// Records `verification` as the model the session's findings are judged by from now on, or
+    /// that none judges them.
+    pub fn set_verification(&self, verification: Option<&Verification>) -> Result<(), Error> {
         let mut header = self.header()?;
-        header.verification = verification.clone();
+        header.verification = verification.cloned();
         self.write(|write| {
             write
                 .open_table(HEADER)?
