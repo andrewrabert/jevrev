@@ -103,7 +103,7 @@ No scan writes to the code it reads. `scan-git` and `scan-github` read the code 
 | `--api-key` | `TYPESAFE_API_KEY` | TypeSafe API key. Required. |
 | `--base-url` | `TYPESAFE_BASE_URL` | TypeSafe API URL. |
 | `--model` | `TYPESAFE_DEFAULT_MODEL` | Jev model to ask. |
-| `--timeout` | `TYPESAFE_TIMEOUT` | Seconds each connection and read may take, 90 by default. `inf` means no limit. |
+| `--timeout` | `TYPESAFE_TIMEOUT` | Seconds each request may take, 90 by default. `inf` means no limit. |
 | `-c`/`--concurrency N` | `JEVREV_CONCURRENCY` | Most jev requests in flight at once, 8 by default. |
 | `--cache` | `JEVREV_CACHE` | A jev response cache shared by every session. Each session keeps its own answers regardless. |
 | `--verify-model VENDOR/MODEL` | `JEVREV_VERIFY_MODEL` | The model that judges the findings. Required without `--skip-verify`. See [The model that judges the findings](#the-model-that-judges-the-findings). |

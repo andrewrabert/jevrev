@@ -33,7 +33,6 @@ postcard = { version = "1", features = ["use-std"] }
 redb = "5"
 regex = "1"
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
-reqwest-middleware = { version = "0.5", default-features = false }
 rig-agent = { version = "0.47", default-features = false }
 rig-core = { version = "0.47", default-features = false, features = ["reqwest"] }
 rig-reqwest = { version = "0.47", default-features = false, features = ["reqwest-middleware-rustls"] }

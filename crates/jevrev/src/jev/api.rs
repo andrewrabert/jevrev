@@ -1,19 +1,21 @@
-use anyhow::{Context, anyhow, bail};
+use anyhow::{anyhow, bail};
 use std::ffi::OsStr;
-use std::time::{Duration, SystemTime};
+use std::sync::Arc;
+use std::time::Duration;
 
 use indexmap::IndexMap;
-use reqwest_middleware::ClientWithMiddleware;
-use rig_core::ProviderResponseError;
-use rig_core::error::ErrorReport;
+use jevrev_typesafe::{
+    Assets, ContextLength, Endpoint, Entry, NoulCriteria, NoulQuestion, QuestionName,
+    RequestTimeout, State, Structure, Text,
+};
 
 use crate::Error;
 use crate::jev::ask::{Criteria, Instructions};
 use crate::jev::cache::{Cache, CacheKey};
-use crate::jev::throttle::Throttle;
-use crate::retry::{RetryPolicy, Verdict};
+use crate::scan::Concurrency;
 
-const MAX_ERROR_BODY_LENGTH: usize = 200;
+/// The most characters of a jev error that are shown.
+const MAX_ERROR_LENGTH: usize = 300;
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct ApiKey(String);
@@ -68,6 +70,7 @@ impl BaseUrl {
     }
 }
 
+/// How long one request to jev may take, or no limit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Timeout(Option<Duration>);
 
@@ -118,44 +121,20 @@ impl Model {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct AskRequest {
-    pub(crate) url: url::Url,
-    pub(crate) body: String,
-}
-
-#[derive(Debug, Clone, PartialEq)]
 pub struct NoulAnswer {
     pub question: String,
     pub probability: Probability,
 }
 
+/// Asks jev through the `jevrev-typesafe` client, which sizes, paces and retries each request,
+/// and keeps every answer in the caches.
 #[derive(Clone)]
 pub struct Client {
-    http: ClientWithMiddleware,
-    api_key: ApiKey,
+    /// Shared by this client's clones, so a rate limit on one request slows every request.
+    jev: Arc<jevrev_typesafe::Client>,
     url: url::Url,
     model: Model,
     caches: Vec<Cache>,
-    retry: RetryPolicy,
-    /// Shared by this client's clones, so a rate limit on one request slows every request.
-    throttle: std::sync::Arc<Throttle>,
-}
-
-/// Why a request to jev got no answer.
-enum Failure {
-    /// jev answered with an error status, as rig reports it.
-    Status(reqwest::StatusCode, Box<ErrorReport>, String),
-    /// The request did not get a response.
-    Transport(reqwest_middleware::Error),
-    /// The response did not read or decode.
-    Response(String),
-}
-
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
-pub struct SystemOneRequest {
-    pub model: Model,
-    pub state: String,
-    pub questions: Questions,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -167,14 +146,6 @@ impl Questions {
             bail!("questions: none given");
         }
         Ok(Questions(questions))
-    }
-
-    pub fn contains(&self, name: &str) -> bool {
-        self.0.contains_key(name)
-    }
-
-    pub fn names(&self) -> impl Iterator<Item = &str> {
-        self.0.keys().map(String::as_str)
     }
 }
 
@@ -209,103 +180,58 @@ pub enum Question {
 )]
 pub struct Probability(f64);
 
-#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SystemOneResponse {
-    model: String,
-    answers: IndexMap<String, Answer>,
-    usage: Usage,
-}
-
-impl SystemOneResponse {
-    pub fn model(&self) -> &str {
-        &self.model
-    }
-
-    pub fn answers(&self) -> &IndexMap<String, Answer> {
-        &self.answers
-    }
-
-    pub fn usage(&self) -> Usage {
-        self.usage
+impl Timeout {
+    /// The timeout as jev's client takes it; no limit is the longest time there is.
+    fn request(self) -> Result<RequestTimeout, Error> {
+        Ok(RequestTimeout::new(self.0.unwrap_or(Duration::MAX))?)
     }
 }
 
-#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
-#[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
-pub enum Answer {
-    Noul { noul: Probability },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Usage {
-    pub input_tokens: u64,
-    pub output_tokens: u64,
+impl Question {
+    /// The question as jev's client takes it.
+    fn typed(&self) -> Result<jevrev_typesafe::Question, Error> {
+        let Question::Noul {
+            instructions,
+            criteria,
+        } = self;
+        let instructions = serde_json::to_string(instructions).expect("instructions serialize");
+        let criteria = criteria.as_ref().map(|criteria| {
+            NoulCriteria::new(
+                Entry::Text(Text::new(&criteria.when_true)),
+                Entry::Text(Text::new(&criteria.when_false)),
+            )
+        });
+        Ok(jevrev_typesafe::Question::Noul(NoulQuestion::new(
+            Entry::Structure(Structure::parse(&instructions)?),
+            criteria,
+        )?))
+    }
 }
 
 impl Client {
+    /// A client sending at most `concurrency` requests at once, each within `timeout`.
     pub fn new(
         api_key: ApiKey,
         base_url: &BaseUrl,
         model: Model,
         timeout: Timeout,
+        concurrency: Concurrency,
         caches: Vec<Cache>,
     ) -> Result<Client, Error> {
-        Client::build(api_key, base_url, model, timeout, caches, None)
-    }
-
-    #[cfg(test)]
-    fn with_transport(
-        api_key: ApiKey,
-        base_url: &BaseUrl,
-        model: Model,
-        caches: Vec<Cache>,
-        transport: std::sync::Arc<dyn reqwest_middleware::Middleware>,
-    ) -> Result<Client, Error> {
-        Client::build(
-            api_key,
-            base_url,
-            model,
-            Timeout::default(),
-            caches,
-            Some(transport),
-        )
-    }
-
-    fn build(
-        api_key: ApiKey,
-        base_url: &BaseUrl,
-        model: Model,
-        timeout: Timeout,
-        caches: Vec<Cache>,
-        transport: Option<std::sync::Arc<dyn reqwest_middleware::Middleware>>,
-    ) -> Result<Client, Error> {
-        let mut builder = reqwest::Client::builder()
-            .user_agent(crate::USER_AGENT)
-            .redirect(reqwest::redirect::Policy::none());
-        if let Timeout(Some(timeout)) = timeout {
-            builder = builder.connect_timeout(timeout).read_timeout(timeout);
-        }
-        let http = builder.build().with_context(|| "HTTP".to_string())?;
-        let mut http = reqwest_middleware::ClientBuilder::new(http);
-        if let Some(transport) = transport {
-            http = http.with_arc(transport);
-        }
+        let url = base_url.systemone();
+        let jev = jevrev_typesafe::Client::new(
+            jevrev_typesafe::ApiKey::new(&api_key.0)?,
+            &jevrev_typesafe::UserAgent::new(crate::USER_AGENT)?,
+            Endpoint::parse(url.as_str()).map_err(|e| anyhow!("{url}: {e}"))?,
+            jevrev_typesafe::Concurrency::new(concurrency.non_zero()),
+            timeout.request()?,
+        )?;
         Ok(Client {
-            http: http.build(),
-            api_key,
-            url: base_url.systemone(),
+            jev: Arc::new(jev),
+            url,
             model,
             caches,
-            retry: RetryPolicy::default(),
-            throttle: Default::default(),
         })
-    }
-
-    #[cfg(test)]
-    fn with_retry(self, retry: RetryPolicy) -> Client {
-        Client { retry, ..self }
     }
 
     pub async fn ask(&self, questions: Questions, state: String) -> Result<NoulAnswers, Error> {
@@ -332,35 +258,24 @@ impl Client {
                 }
             }
         }
-        let missed: IndexMap<String, Question> = questions
+        let missed: Vec<(&String, &Question)> = questions
             .0
             .iter()
             .zip(&found)
             .filter(|(_, probability)| probability.is_none())
-            .map(|((name, question), _)| (name.clone(), question.clone()))
+            .map(|(question, _)| question)
             .collect();
         if !missed.is_empty() {
-            let request = SystemOneRequest {
-                model: self.model.clone(),
-                state,
-                questions: Questions(missed),
-            };
-            let ask_request = AskRequest {
-                url: self.url.clone(),
-                body: serde_json::to_string(&request).expect("a request serializes"),
-            };
-            let response = self.ask_request(&ask_request).await?;
-            let answers = NoulAnswers::try_new(&response, &request.questions)
-                .map_err(|e| anyhow!("POST {}: {e}", self.url))?;
+            let answers = self.ask_jev(&missed, &state).await?;
             let unanswered = keys
                 .iter()
                 .zip(found.iter_mut())
                 .filter(|(_, probability)| probability.is_none());
-            for ((key, slot), answer) in unanswered.zip(answers.0) {
+            for ((key, slot), probability) in unanswered.zip(answers) {
                 for cache in &self.caches {
-                    cache.put(*key, answer.probability)?;
+                    cache.put(*key, probability)?;
                 }
-                *slot = Some(answer.probability);
+                *slot = Some(probability);
             }
         }
         questions
@@ -391,95 +306,38 @@ impl Client {
         first
     }
 
-    /// jev's response to `request`. A failure worth retrying is sent again as long as
-    /// `self.retry` says: a status rig calls retryable, such as 429, after the wait the
-    /// response asks for, or a connection that failed or timed out. Every attempt waits its turn
-    /// under `self.throttle`, and a 429 or 529 holds every request until its wait is over.
-    async fn ask_request(&self, request: &AskRequest) -> Result<SystemOneResponse, Error> {
-        let endpoint = format!("POST {}", request.url);
-        let mut retries = 0;
-        loop {
-            self.throttle.wait().await;
-            let failure = match self.send(request).await {
-                Ok(response) => {
-                    self.throttle.speed_up();
-                    return Ok(response);
-                }
-                Err(failure) => failure,
-            };
-            let (verdict, message) = match failure {
-                Failure::Status(status, report, message) => {
-                    let now = SystemTime::now();
-                    let verdict = self.retry.verdict(&report, retries, now);
-                    if status.as_u16() == 429 || status.as_u16() == 529 {
-                        // Every other request holds off, even when this one is not sent again.
-                        let pause = match verdict {
-                            Verdict::Retry(wait) => wait,
-                            Verdict::GaveUp(_) | Verdict::Final => {
-                                self.retry.pause(retries, report.retry_after(now))
-                            }
-                        };
-                        self.throttle.slow_down(tokio::time::Instant::now(), pause);
-                    }
-                    (verdict, message)
-                }
-                Failure::Transport(e) if e.is_connect() || e.is_timeout() => {
-                    (self.retry.retry(retries, None), e.to_string())
-                }
-                Failure::Transport(e) => (Verdict::Final, e.to_string()),
-                Failure::Response(message) => (Verdict::Final, message),
-            };
-            match verdict {
-                Verdict::Retry(wait) => {
-                    retries += 1;
-                    eprintln!(
-                        "jev: {endpoint}: {message}; retrying in {:.1}s (retry {retries}/{})",
-                        wait.as_secs_f64(),
-                        self.retry.max_retries
-                    );
-                    tokio::time::sleep(wait).await;
-                }
-                Verdict::GaveUp(why) => bail!("{endpoint}: {message}; giving up: {why}"),
-                Verdict::Final => bail!("{endpoint}: {message}"),
-            }
-        }
-    }
-
-    /// Sends `request` once.
-    async fn send(&self, request: &AskRequest) -> Result<SystemOneResponse, Failure> {
-        let response = self
-            .http
-            .post(request.url.clone())
-            .bearer_auth(&self.api_key.0)
-            .header(reqwest::header::ACCEPT, "application/json")
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(request.body.clone())
-            .send()
-            .await
-            .map_err(Failure::Transport)?;
-        let status = response.status();
-        if !status.is_success() {
-            let headers = response.headers().clone();
-            let body = response
-                .text()
-                .await
-                .map_err(|e| Failure::Response(e.to_string()))?;
-            let shown: String = body.trim().chars().take(MAX_ERROR_BODY_LENGTH).collect();
-            let report = rig_core::ProviderError::ProviderResponse(
-                ProviderResponseError::new(status, body).with_headers(Some(headers)),
-            )
-            .report();
-            return Err(Failure::Status(
-                status,
-                Box::new(report),
-                format!("{status} {shown}"),
-            ));
-        }
-        let body = response
-            .bytes()
-            .await
-            .map_err(|e| Failure::Response(e.to_string()))?;
-        serde_json::from_slice(&body).map_err(|e| Failure::Response(e.to_string()))
+    /// jev's answer to each of `questions` about `state`, in their order.
+    async fn ask_jev(
+        &self,
+        questions: &[(&String, &Question)],
+        state: &str,
+    ) -> Result<Vec<Probability>, Error> {
+        let typed = questions
+            .iter()
+            .map(|(name, question)| Ok((QuestionName::new(name), question.typed()?)))
+            .collect::<Result<_, Error>>()?;
+        let request = jevrev_typesafe::Request::new(
+            jevrev_typesafe::Model::new(self.model.as_str())?,
+            State::new(Entry::Text(Text::new(state))),
+            jevrev_typesafe::Questions::new(typed)?,
+            Assets::new(Vec::new())?,
+            ContextLength::Default,
+        )?;
+        let endpoint = format!("POST {}", self.url);
+        let response = self.jev.ask(&request).await.map_err(|e| {
+            let shown: String = e.to_string().chars().take(MAX_ERROR_LENGTH).collect();
+            anyhow!("{endpoint}: {shown}")
+        })?;
+        // The response holds one answer to each question asked, in the order asked.
+        response
+            .answers()
+            .iter()
+            .map(|(name, answer)| match answer {
+                jevrev_typesafe::Answer::Noul(noul) => Probability::try_new(noul.value())
+                    .map_err(|e| anyhow!("{endpoint}: answers: {name}: {e}")),
+                _ => bail!("{endpoint}: answers: {name} is not a noul"),
+            })
+            .collect()
     }
 }
 
@@ -487,26 +345,6 @@ impl Client {
 pub struct NoulAnswers(Vec<NoulAnswer>);
 
 impl NoulAnswers {
-    pub fn try_new(
-        response: &SystemOneResponse,
-        questions: &Questions,
-    ) -> Result<NoulAnswers, Error> {
-        if let Some(name) = response.answers.keys().find(|n| !questions.contains(n)) {
-            bail!("answers: {name:?} is not a question that was asked");
-        }
-        questions
-            .names()
-            .map(|name| match response.answers.get(name) {
-                Some(Answer::Noul { noul }) => Ok(NoulAnswer {
-                    question: name.to_string(),
-                    probability: *noul,
-                }),
-                None => bail!("answers: question {name:?} has no answer"),
-            })
-            .collect::<Result<_, _>>()
-            .map(NoulAnswers)
-    }
-
     pub fn iter(&self) -> impl Iterator<Item = &NoulAnswer> {
         self.0.iter()
     }
@@ -514,83 +352,106 @@ impl NoulAnswers {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    fn parse(body: &str) -> serde_json::Result<SystemOneResponse> {
-        serde_json::from_str(body)
-    }
+    use indexmap::IndexMap;
+    use redb::{ConcurrencyMode, Database, ReadableDatabase, ReadableTable, TableDefinition};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    fn body(answers: &str) -> String {
-        format!(
-            r#"{{"model": "jev-1.14.0", "answers": {answers}, "usage": {{"input_tokens": 120, "output_tokens": 12}}}}"#
-        )
-    }
+    use crate::jev::api::{
+        ApiKey, BaseUrl, Client, Model, NoulAnswer, Probability, Question, Questions, Timeout,
+    };
+    use crate::jev::ask::{Criteria, Instructions};
+    use crate::jev::cache::{Cache, CacheFile, CacheKey};
+    use crate::scan::Concurrency;
 
-    #[test]
-    fn parses_a_full_response() {
-        let response = parse(&body(r#"{"q1": {"type": "noul", "noul": 0.98}}"#)).unwrap();
-        assert_eq!(response.model(), "jev-1.14.0");
-        assert_eq!(
-            *response.answers(),
-            IndexMap::from([(
-                "q1".to_string(),
-                Answer::Noul {
-                    noul: Probability::try_new(0.98).unwrap()
-                }
-            )])
-        );
-        assert_eq!(
-            response.usage(),
-            Usage {
-                input_tokens: 120,
-                output_tokens: 12
+    const RESPONSE: &str = r#"{"model": "jev-1.14.0", "answers": {"q1": {"type": "noul", "noul": 0.25}}, "usage": {"input_tokens": 10, "output_tokens": 1}}"#;
+
+    /// A stand-in for jev on a local socket: it answers each request with the status and body
+    /// `answer` gives for the request's body.
+    async fn stand_in<F>(answer: F) -> BaseUrl
+    where
+        F: Fn(&serde_json::Value) -> (u16, String) + Send + Sync + 'static,
+    {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let answer = Arc::new(answer);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(reply(stream, Arc::clone(&answer)));
             }
+        });
+        BaseUrl::try_new(format!("http://{address}")).unwrap()
+    }
+
+    /// Reads one request from `stream` and writes the stand-in's answer to it.
+    async fn reply<F>(mut stream: tokio::net::TcpStream, answer: Arc<F>)
+    where
+        F: Fn(&serde_json::Value) -> (u16, String) + Send + Sync + 'static,
+    {
+        let mut received = Vec::new();
+        let mut chunk = vec![0_u8; 64 * 1024];
+        let request = loop {
+            let Ok(read @ 1..) = stream.read(&mut chunk).await else {
+                return;
+            };
+            received.extend_from_slice(&chunk[..read]);
+            let Some(head) = received.windows(4).position(|w| w == b"\r\n\r\n") else {
+                continue;
+            };
+            let length = String::from_utf8_lossy(&received[..head])
+                .lines()
+                .filter_map(|line| line.split_once(':'))
+                .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            if let Some(body) = received.get(head + 4..head + 4 + length) {
+                break serde_json::from_slice(body).unwrap();
+            }
+        };
+        let (status, body) = (*answer)(&request);
+        let response = format!(
+            "HTTP/1.1 {status} Reply\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
         );
+        let _ = stream.write_all(response.as_bytes()).await;
+        let _ = stream.shutdown().await;
     }
 
-    #[test]
-    fn parses_the_probability_bounds() {
-        for noul in ["0", "1", "0.0", "1.0"] {
-            let answers = format!(r#"{{"q1": {{"type": "noul", "noul": {noul}}}}}"#);
-            assert!(parse(&body(&answers)).is_ok(), "{noul}");
-        }
+    /// A stand-in answering every request with `RESPONSE`; it counts the requests.
+    async fn serve() -> (BaseUrl, Arc<AtomicUsize>) {
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&requests);
+        let jev = stand_in(move |_| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            (200, RESPONSE.to_string())
+        })
+        .await;
+        (jev, requests)
     }
 
-    #[test]
-    fn a_probability_out_of_range_fails_to_construct() {
-        for noul in ["-0.01", "1.01", "2"] {
-            let answers = format!(r#"{{"q1": {{"type": "noul", "noul": {noul}}}}}"#);
-            assert!(parse(&body(&answers)).is_err(), "{noul}");
-        }
+    fn client(jev: &BaseUrl, cache: Option<&Path>) -> Client {
+        let caches = cache
+            .map(|dir| Cache::open(&CacheFile::try_new(dir.join("cache.redb")).unwrap()).unwrap())
+            .into_iter()
+            .collect();
+        client_over(jev, caches)
     }
 
-    #[test]
-    fn a_response_missing_a_field_fails_to_construct() {
-        for body in [
-            r#"{"answers": {"q1": {"type": "noul", "noul": 0.5}}, "usage": {"input_tokens": 1, "output_tokens": 1}}"#,
-            r#"{"model": "m", "usage": {"input_tokens": 1, "output_tokens": 1}}"#,
-            r#"{"model": "m", "answers": {"q1": {"type": "noul", "noul": 0.5}}}"#,
-            r#"{"model": "m", "answers": {"q1": {"type": "noul", "noul": 0.5}}, "usage": {"input_tokens": 1}}"#,
-            r#"{"model": "m", "answers": {"q1": {"type": "noul"}}, "usage": {"input_tokens": 1, "output_tokens": 1}}"#,
-        ] {
-            assert!(parse(body).is_err(), "{body}");
-        }
-    }
-
-    #[test]
-    fn a_response_with_an_unknown_field_fails_to_construct() {
-        for body in [
-            r#"{"model": "m", "answers": {"q1": {"type": "noul", "noul": 0.5}}, "usage": {"input_tokens": 1, "output_tokens": 1}, "fart": 1}"#,
-            r#"{"model": "m", "answers": {"q1": {"type": "noul", "noul": 0.5, "fart": 1}}, "usage": {"input_tokens": 1, "output_tokens": 1}}"#,
-            r#"{"model": "m", "answers": {"q1": {"type": "noul", "noul": 0.5}}, "usage": {"input_tokens": 1, "output_tokens": 1, "fart": 1}}"#,
-            r#"{"model": "m", "answers": {"q1": {"type": "choice", "choice": "a"}}, "usage": {"input_tokens": 1, "output_tokens": 1}}"#,
-        ] {
-            assert!(parse(body).is_err(), "{body}");
-        }
-    }
-
-    fn written(request: &SystemOneRequest) -> serde_json::Value {
-        serde_json::to_value(request).unwrap()
+    fn client_over(jev: &BaseUrl, caches: Vec<Cache>) -> Client {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        Client::new(
+            ApiKey::try_new("key").unwrap(),
+            jev,
+            Model::try_new("fartburger").unwrap(),
+            Timeout::default(),
+            Concurrency::default(),
+            caches,
+        )
+        .unwrap()
     }
 
     fn noul(criteria: Option<Criteria>) -> Questions {
@@ -607,41 +468,64 @@ mod tests {
         .unwrap()
     }
 
-    #[test]
-    fn a_request_serializes_as_documented() {
-        let request = SystemOneRequest {
-            model: Model::try_new("m").unwrap(),
-            state: "s".into(),
-            questions: noul(Some(Criteria {
-                when_true: "y".into(),
-                when_false: "n".into(),
-            })),
+    #[tokio::test]
+    async fn a_request_is_sent_as_documented() {
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let kept = Arc::clone(&sent);
+        let jev = stand_in(move |request| {
+            kept.lock().unwrap().push(request.clone());
+            (200, RESPONSE.to_string())
+        })
+        .await;
+        let client = client(&jev, None);
+        let criteria = Criteria {
+            when_true: "y".into(),
+            when_false: "n".into(),
         };
+        client.ask(noul(Some(criteria)), "s".into()).await.unwrap();
+        client.ask(noul(None), "s".into()).await.unwrap();
         assert_eq!(
-            written(&request),
-            serde_json::json!({
-                "model": "m",
-                "state": "s",
-                "questions": {"q1": {
-                    "type": "noul",
-                    "instructions": {"task": "t", "flags": "f"},
-                    "criteria": {"true": "y", "false": "n"},
-                }},
-            })
+            *sent.lock().unwrap(),
+            [
+                serde_json::json!({
+                    "model": "fartburger",
+                    "state": "s",
+                    "questions": {"q1": {
+                        "type": "noul",
+                        "instructions": {"task": "t", "flags": "f"},
+                        "criteria": {"true": "y", "false": "n"},
+                    }},
+                }),
+                serde_json::json!({
+                    "model": "fartburger",
+                    "state": "s",
+                    "questions": {"q1": {
+                        "type": "noul",
+                        "instructions": {"task": "t", "flags": "f"},
+                    }},
+                }),
+            ]
         );
     }
 
     #[test]
-    fn a_question_without_criteria_serializes_without_them() {
-        let request = SystemOneRequest {
-            model: Model::try_new("m").unwrap(),
-            state: "s".into(),
-            questions: noul(None),
-        };
-        assert_eq!(
-            written(&request)["questions"]["q1"],
-            serde_json::json!({"type": "noul", "instructions": {"task": "t", "flags": "f"}})
-        );
+    fn a_probability_out_of_range_fails_to_construct() {
+        for probability in [-0.01, 1.01, 2.0, f64::NAN] {
+            assert!(Probability::try_new(probability).is_err(), "{probability}");
+        }
+    }
+
+    #[test]
+    fn a_timeout_is_a_positive_number_of_seconds_or_inf() {
+        for timeout in ["1.5", "90", "inf"] {
+            assert!(
+                Timeout::try_new(timeout).unwrap().request().is_ok(),
+                "{timeout}"
+            );
+        }
+        for timeout in ["0", "-1", "soon"] {
+            assert!(Timeout::try_new(timeout).is_err(), "{timeout}");
+        }
     }
 
     #[test]
@@ -669,69 +553,6 @@ mod tests {
         ]))
         .unwrap();
         assert_ne!(forward, backward);
-    }
-
-    use std::path::Path;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    use redb::{ConcurrencyMode, Database, ReadableDatabase, ReadableTable, TableDefinition};
-
-    use crate::jev::api::{
-        ApiKey, BaseUrl, Client, Model, NoulAnswer, Probability, Question, Questions,
-    };
-    use crate::jev::ask::Instructions;
-    use crate::jev::cache::{Cache, CacheFile, CacheKey};
-    use crate::retry::RetryPolicy;
-
-    const RESPONSE: &str = r#"{"model": "jev-1.14.0", "answers": {"q1": {"type": "noul", "noul": 0.25}}, "usage": {"input_tokens": 10, "output_tokens": 1}}"#;
-
-    type Transport = Arc<dyn reqwest_middleware::Middleware>;
-
-    fn middleware<F>(answer: F) -> F
-    where
-        F: for<'a> Fn(
-            reqwest::Request,
-            &'a mut http::Extensions,
-            reqwest_middleware::Next<'a>,
-        ) -> futures::future::BoxFuture<
-            'a,
-            reqwest_middleware::Result<reqwest::Response>,
-        >,
-    {
-        answer
-    }
-
-    fn serve() -> (Transport, Arc<AtomicUsize>) {
-        let requests = Arc::new(AtomicUsize::new(0));
-        let counted = Arc::clone(&requests);
-        let transport = middleware(move |_, _, _| {
-            counted.fetch_add(1, Ordering::SeqCst);
-            let response = http::Response::builder()
-                .status(200)
-                .header("content-type", "application/json")
-                .body(RESPONSE)
-                .expect("a canned response builds");
-            Box::pin(async move { Ok(reqwest::Response::from(response)) })
-        });
-        (Arc::new(transport), requests)
-    }
-
-    fn client(transport: &Transport, cache: Option<&Path>) -> Client {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        Client::with_transport(
-            ApiKey::try_new("key").unwrap(),
-            &BaseUrl::try_new("https://jev.test").unwrap(),
-            Model::try_new("fartburger").unwrap(),
-            cache
-                .map(|dir| {
-                    Cache::open(&CacheFile::try_new(dir.join("cache.redb")).unwrap()).unwrap()
-                })
-                .into_iter()
-                .collect(),
-            Arc::clone(transport),
-        )
-        .unwrap()
     }
 
     fn questions() -> Questions {
@@ -802,22 +623,22 @@ mod tests {
 
     #[tokio::test]
     async fn a_cached_request_is_not_asked_again() {
-        let (transport, requests) = serve();
+        let (jev, requests) = serve().await;
         let dir = tempfile::tempdir().unwrap();
-        let first = client(&transport, Some(dir.path()));
+        let first = client(&jev, Some(dir.path()));
         assert_eq!(ask(&first, "state").await, answers());
         first.finish().unwrap();
         drop(first);
-        let second = client(&transport, Some(dir.path()));
+        let second = client(&jev, Some(dir.path()));
         assert_eq!(ask(&second, "state").await, answers());
         assert_eq!(requests.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
     async fn a_cached_answer_that_does_not_decode_is_an_error() {
-        let (transport, requests) = serve();
+        let (jev, requests) = serve().await;
         let dir = tempfile::tempdir().unwrap();
-        let first = client(&transport, Some(dir.path()));
+        let first = client(&jev, Some(dir.path()));
         ask(&first, "state").await;
         first.finish().unwrap();
         drop(first);
@@ -832,7 +653,7 @@ mod tests {
                 .unwrap();
             write.commit().unwrap();
         }
-        let second = client(&transport, Some(dir.path()));
+        let second = client(&jev, Some(dir.path()));
         let error = second.ask(questions(), "state".into()).await.unwrap_err();
         assert!(
             format!("{error:#}").contains("does not decode"),
@@ -843,9 +664,9 @@ mod tests {
 
     #[tokio::test]
     async fn each_request_has_its_own_entry() {
-        let (transport, requests) = serve();
+        let (jev, requests) = serve().await;
         let dir = tempfile::tempdir().unwrap();
-        let client = client(&transport, Some(dir.path()));
+        let client = client(&jev, Some(dir.path()));
         ask(&client, "one").await;
         ask(&client, "two").await;
         client.finish().unwrap();
@@ -856,9 +677,9 @@ mod tests {
 
     #[tokio::test]
     async fn concurrent_requests_are_all_written() {
-        let (transport, requests) = serve();
+        let (jev, requests) = serve().await;
         let dir = tempfile::tempdir().unwrap();
-        let client = client(&transport, Some(dir.path()));
+        let client = client(&jev, Some(dir.path()));
         let states: Vec<String> = (0..20).map(|n| format!("state {n}")).collect();
         futures::future::join_all(states.iter().map(|state| ask(&client, state))).await;
         client.finish().unwrap();
@@ -869,13 +690,13 @@ mod tests {
 
     #[tokio::test]
     async fn no_cache_reads_and_writes_nothing() {
-        let (transport, requests) = serve();
+        let (jev, requests) = serve().await;
         let dir = tempfile::tempdir().unwrap();
-        let cached = client(&transport, Some(dir.path()));
+        let cached = client(&jev, Some(dir.path()));
         ask(&cached, "state").await;
         cached.finish().unwrap();
         drop(cached);
-        let uncached = client(&transport, None);
+        let uncached = client(&jev, None);
         assert_eq!(ask(&uncached, "state").await, answers());
         assert_eq!(ask(&uncached, "two").await, answers());
         uncached.finish().unwrap();
@@ -885,9 +706,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_cached_probability_out_of_range_is_an_error() {
-        let (transport, requests) = serve();
+        let (jev, requests) = serve().await;
         let dir = tempfile::tempdir().unwrap();
-        let first = client(&transport, Some(dir.path()));
+        let first = client(&jev, Some(dir.path()));
         ask(&first, "state").await;
         first.finish().unwrap();
         drop(first);
@@ -903,7 +724,7 @@ mod tests {
                 .unwrap();
             write.commit().unwrap();
         }
-        let second = client(&transport, Some(dir.path()));
+        let second = client(&jev, Some(dir.path()));
         let error = second.ask(questions(), "state".into()).await.unwrap_err();
         assert!(
             format!("{error:#}").contains("does not decode"),
@@ -912,15 +733,13 @@ mod tests {
         assert_eq!(requests.load(Ordering::SeqCst), 1);
     }
 
-    /// A transport answering every question it is asked with 0.25; it keeps each request's
+    /// A stand-in answering every question it is asked with 0.25; it keeps each request's
     /// questions, by name.
-    fn echo() -> (Transport, Arc<std::sync::Mutex<Vec<Vec<String>>>>) {
-        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    async fn echo() -> (BaseUrl, Arc<Mutex<Vec<Vec<String>>>>) {
+        let asked = Arc::new(Mutex::new(Vec::new()));
         let kept = Arc::clone(&asked);
-        let transport = middleware(move |request, _, _| {
-            let body: serde_json::Value =
-                serde_json::from_slice(request.body().unwrap().as_bytes().unwrap()).unwrap();
-            let names: Vec<String> = body["questions"]
+        let jev = stand_in(move |request| {
+            let names: Vec<String> = request["questions"]
                 .as_object()
                 .unwrap()
                 .keys()
@@ -940,16 +759,11 @@ mod tests {
                 "model": "jev-1.14.0",
                 "answers": answers,
                 "usage": {"input_tokens": 10, "output_tokens": 1},
-            })
-            .to_string();
-            let response = http::Response::builder()
-                .status(200)
-                .header("content-type", "application/json")
-                .body(body)
-                .expect("a canned response builds");
-            Box::pin(async move { Ok(reqwest::Response::from(response)) })
-        });
-        (Arc::new(transport), asked)
+            });
+            (200, body.to_string())
+        })
+        .await;
+        (jev, asked)
     }
 
     /// Questions named by the first of each pair, with the second as their task.
@@ -984,13 +798,13 @@ mod tests {
 
     #[tokio::test]
     async fn only_the_uncached_questions_are_asked() {
-        let (transport, asked) = echo();
+        let (jev, asked) = echo().await;
         let dir = tempfile::tempdir().unwrap();
-        let first = client(&transport, Some(dir.path()));
+        let first = client(&jev, Some(dir.path()));
         names(&first, tasks(&[("b", "two")])).await;
         first.finish().unwrap();
         drop(first);
-        let client = client(&transport, Some(dir.path()));
+        let client = client(&jev, Some(dir.path()));
         let answered = names(
             &client,
             tasks(&[("a", "one"), ("b", "two"), ("c", "three")]),
@@ -1002,42 +816,28 @@ mod tests {
 
     #[tokio::test]
     async fn a_renamed_question_is_cached() {
-        let (transport, asked) = echo();
+        let (jev, asked) = echo().await;
         let dir = tempfile::tempdir().unwrap();
-        let first = client(&transport, Some(dir.path()));
+        let first = client(&jev, Some(dir.path()));
         names(&first, tasks(&[("a", "one")])).await;
         first.finish().unwrap();
         drop(first);
-        let client = client(&transport, Some(dir.path()));
+        let client = client(&jev, Some(dir.path()));
         assert_eq!(names(&client, tasks(&[("z", "one")])).await, ["z"]);
         assert_eq!(asked.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]
     async fn an_answer_is_copied_into_the_caches_before_the_one_holding_it() {
-        let (transport, asked) = echo();
+        let (jev, asked) = echo().await;
         let (first, second) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let open =
             |dir: &Path| Cache::open(&CacheFile::try_new(dir.join("cache.redb")).unwrap()).unwrap();
-        let only_second = Client::with_transport(
-            ApiKey::try_new("key").unwrap(),
-            &BaseUrl::try_new("https://jev.test").unwrap(),
-            Model::try_new("fartburger").unwrap(),
-            vec![open(second.path())],
-            Arc::clone(&transport),
-        )
-        .unwrap();
+        let only_second = client_over(&jev, vec![open(second.path())]);
         names(&only_second, tasks(&[("a", "one")])).await;
         only_second.finish().unwrap();
         drop(only_second);
-        let both = Client::with_transport(
-            ApiKey::try_new("key").unwrap(),
-            &BaseUrl::try_new("https://jev.test").unwrap(),
-            Model::try_new("fartburger").unwrap(),
-            vec![open(first.path()), open(second.path())],
-            Arc::clone(&transport),
-        )
-        .unwrap();
+        let both = client_over(&jev, vec![open(first.path()), open(second.path())]);
         names(&both, tasks(&[("a", "one"), ("b", "two")])).await;
         both.finish().unwrap();
         drop(both);
@@ -1092,9 +892,9 @@ mod tests {
 
     #[tokio::test]
     async fn an_entry_is_the_probability_under_the_noul_hash() {
-        let (transport, _) = serve();
+        let (jev, _) = serve().await;
         let dir = tempfile::tempdir().unwrap();
-        let client = client(&transport, Some(dir.path()));
+        let client = client(&jev, Some(dir.path()));
         ask(&client, "state").await;
         client.finish().unwrap();
         drop(client);
@@ -1122,15 +922,15 @@ mod tests {
 
     #[tokio::test]
     async fn a_response_without_an_answer_to_a_question_is_an_error_and_not_cached() {
-        let (transport, _) = serve();
+        let (jev, _) = serve().await;
         let dir = tempfile::tempdir().unwrap();
-        let client = client(&transport, Some(dir.path()));
+        let client = client(&jev, Some(dir.path()));
         let error = client
             .ask(questions_named(&["q1", "q2"]), "state".into())
             .await
             .unwrap_err();
         assert!(
-            format!("{error:#}").contains("\"q2\" has no answer"),
+            format!("{error:#}").contains("jev did not answer q2"),
             "{error:#}"
         );
         client.finish().unwrap();
@@ -1140,15 +940,15 @@ mod tests {
 
     #[tokio::test]
     async fn a_response_answering_no_question_is_an_error_and_not_cached() {
-        let (transport, _) = serve();
+        let (jev, _) = serve().await;
         let dir = tempfile::tempdir().unwrap();
-        let client = client(&transport, Some(dir.path()));
+        let client = client(&jev, Some(dir.path()));
         let error = client
             .ask(questions_named(&["q2"]), "state".into())
             .await
             .unwrap_err();
         assert!(
-            format!("{error:#}").contains("\"q1\" is not a question that was asked"),
+            format!("{error:#}").contains("jev answered q1, which was not asked"),
             "{error:#}"
         );
         client.finish().unwrap();
@@ -1156,124 +956,17 @@ mod tests {
         assert!(entries(dir.path()).is_empty());
     }
 
-    /// A transport answering each request with the next of `responses`, each a status, a
-    /// retry-after header or none, and a body; it counts the requests.
-    fn scripted(
-        responses: Vec<(u16, Option<&'static str>, &'static str)>,
-    ) -> (Transport, Arc<AtomicUsize>) {
+    #[tokio::test]
+    async fn a_request_too_long_for_jev_is_not_sent_again() {
         let requests = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&requests);
-        let transport = middleware(move |_, _, _| {
-            let n = counted.fetch_add(1, Ordering::SeqCst);
-            let (status, retry_after, body) = responses[n.min(responses.len() - 1)];
-            let mut response = http::Response::builder()
-                .status(status)
-                .header("content-type", "application/json");
-            if let Some(seconds) = retry_after {
-                response = response.header("retry-after", seconds);
-            }
-            let response = response.body(body).expect("a canned response builds");
-            Box::pin(async move { Ok(reqwest::Response::from(response)) })
-        });
-        (Arc::new(transport), requests)
-    }
-
-    const RATE_LIMITED: &str = r#"{"detail":{"error_type":"api_usage_error","message":"Rate limit exceeded. Please retry shortly."}}"#;
-
-    #[tokio::test(start_paused = true)]
-    async fn a_rate_limited_request_is_sent_again_after_the_wait_it_asks() {
-        let (transport, requests) = scripted(vec![
-            (429, Some("3"), RATE_LIMITED),
-            (429, None, RATE_LIMITED),
-            (200, None, RESPONSE),
-        ]);
-        let client = client(&transport, None);
-        let started = tokio::time::Instant::now();
-        assert_eq!(ask(&client, "state").await, answers());
-        assert_eq!(requests.load(Ordering::SeqCst), 3);
-        // 3s asked, then the second retry's backoff: 4s, less at most a quarter.
-        let waited = started.elapsed();
-        assert!(waited >= Duration::from_secs(6), "{waited:?}");
-        assert!(waited <= Duration::from_secs(7), "{waited:?}");
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_rate_limit_on_one_request_holds_the_others_then_spaces_them_out() {
-        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let recorded = Arc::clone(&sent);
-        let origin = tokio::time::Instant::now();
-        let transport: Transport = Arc::new(middleware(move |_, _, _| {
-            let mut sent = recorded.lock().unwrap();
-            let status = if sent.is_empty() { 429 } else { 200 };
-            sent.push(origin.elapsed());
-            let mut response = http::Response::builder()
-                .status(status)
-                .header("content-type", "application/json");
-            if status == 429 {
-                response = response.header("retry-after", "3");
-            }
-            let body = if status == 429 {
-                RATE_LIMITED
-            } else {
-                RESPONSE
-            };
-            let response = response.body(body).expect("a canned response builds");
-            Box::pin(async move { Ok(reqwest::Response::from(response)) })
-        }));
-        let client = client(&transport, None);
-        let later = |seconds| {
-            let client = client.clone();
-            async move {
-                tokio::time::sleep(Duration::from_secs(seconds)).await;
-                ask(&client, "state").await
-            }
-        };
-        let (first, second, third) = tokio::join!(later(0), later(1), later(2));
-        assert_eq!([first, second, third], [answers(), answers(), answers()]);
-        // The first is refused and asked to wait 3s; the others, started meanwhile, wait with
-        // it, then all three start 100ms apart.
-        let ms = Duration::from_millis;
-        assert_eq!(*sent.lock().unwrap(), [ms(0), ms(3000), ms(3100), ms(3200)]);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_rate_limited_request_that_gives_up_still_holds_the_others() {
-        let (transport, requests) = scripted(vec![
-            (429, Some("120"), RATE_LIMITED),
-            (200, None, RESPONSE),
-        ]);
-        let client = client(&transport, None);
-        let started = tokio::time::Instant::now();
-        // Asked to wait past the most the policy waits, the first request gives up.
-        assert!(client.ask(questions(), "first".into()).await.is_err());
-        assert_eq!(ask(&client, "second").await, answers());
-        assert_eq!(requests.load(Ordering::SeqCst), 2);
-        // The second is held for the most the policy waits, not sent into the rate limit.
-        assert_eq!(started.elapsed(), Duration::from_secs(60));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_request_still_rate_limited_after_every_retry_fails() {
-        let (transport, requests) = scripted(vec![(429, None, RATE_LIMITED)]);
-        let client = client(&transport, None).with_retry(RetryPolicy {
-            max_retries: 2,
-            ..RetryPolicy::default()
-        });
-        let error = client.ask(questions(), "state".into()).await.unwrap_err();
-        let error = format!("{error:#}");
-        assert!(error.contains("429 Too Many Requests"), "{error}");
-        assert!(error.contains("giving up"), "{error}");
-        assert_eq!(requests.load(Ordering::SeqCst), 3);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_request_too_long_for_jev_is_not_sent_again() {
-        let (transport, requests) = scripted(vec![(
-            400,
-            None,
-            r#"{"detail":{"error_type":"max_tokens_exceeded"}}"#,
-        )]);
-        let client = client(&transport, None);
+        let jev = stand_in(move |_| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            let body = r#"{"detail":{"error_type":"max_tokens_exceeded"}}"#;
+            (400, body.to_string())
+        })
+        .await;
+        let client = client(&jev, None);
         let error = client.ask(questions(), "state".into()).await.unwrap_err();
         assert!(
             format!("{error:#}").contains("max_tokens_exceeded"),

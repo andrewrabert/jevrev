@@ -230,7 +230,7 @@ struct RunArgs {
     api_key: Option<ApiKey>,
     #[arg(long, value_parser = OsStringValueParser::new().try_map(BaseUrl::try_new), help = format!("TypeSafe API base URL, an absolute URL [default: https://api.typesafe.ai] [env: {BASE_URL}]"))]
     base_url: Option<BaseUrl>,
-    #[arg(long, value_parser = OsStringValueParser::new().try_map(Timeout::try_new), help = format!("Seconds each connection and read to the TypeSafe API may take; inf for no limit [default: 90] [env: {TIMEOUT}]"))]
+    #[arg(long, value_parser = OsStringValueParser::new().try_map(Timeout::try_new), help = format!("Seconds each request to the TypeSafe API may take; inf for no limit [default: 90] [env: {TIMEOUT}]"))]
     timeout: Option<Timeout>,
     #[arg(short, long, value_name = "N", value_parser = OsStringValueParser::new().try_map(Concurrency::try_new), help = format!("Most jev requests in flight at once [default: {}] [env: {CONCURRENCY}]", Concurrency::default()))]
     concurrency: Option<Concurrency>,
@@ -308,6 +308,7 @@ impl Run {
             &self.base_url,
             Model::try_new(model)?,
             self.timeout,
+            self.concurrency,
             caches,
         )
     }

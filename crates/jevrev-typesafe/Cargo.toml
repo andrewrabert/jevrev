@@ -1,0 +1,17 @@
+[package]
+name = "jevrev-typesafe"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "Client for the jev System One API: build, size, pace, send and read typed questions."
+
+[dependencies]
+reqwest.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+rustls.workspace = true
+tokio = { workspace = true, features = ["io-util", "test-util"] }
+tracing-subscriber.workspace = true

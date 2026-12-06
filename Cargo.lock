@@ -2420,6 +2420,7 @@ dependencies = [
  "indexmap",
  "jevrev-git",
  "jevrev-github",
+ "jevrev-typesafe",
  "jiff",
  "minijinja",
  "nutype",
@@ -2428,7 +2429,6 @@ dependencies = [
  "redb",
  "regex",
  "reqwest",
- "reqwest-middleware",
  "rig-agent",
  "rig-core",
  "rig-reqwest",
@@ -2482,6 +2482,18 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
+]
+
+[[package]]
+name = "jevrev-typesafe"
+version = "0.1.0-dev"
+dependencies = [
+ "reqwest",
+ "rustls",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

@@ -23,6 +23,7 @@ grep-regex.workspace = true
 grep-searcher.workspace = true
 jevrev-git = { path = "../jevrev-git" }
 jevrev-github = { path = "../jevrev-github" }
+jevrev-typesafe = { path = "../jevrev-typesafe" }
 ignore.workspace = true
 indexmap.workspace = true
 jiff.workspace = true
@@ -33,7 +34,6 @@ postcard.workspace = true
 redb.workspace = true
 regex.workspace = true
 reqwest.workspace = true
-reqwest-middleware.workspace = true
 rig-agent.workspace = true
 rig-core.workspace = true
 rig-reqwest.workspace = true
@@ -61,4 +61,4 @@ http.workspace = true
 rig-agent = { workspace = true, features = ["test-utils"] }
 rig-core = { workspace = true, features = ["test-utils"] }
 tempfile.workspace = true
-tokio = { workspace = true, features = ["test-util"] }
+tokio = { workspace = true, features = ["io-util", "test-util"] }
