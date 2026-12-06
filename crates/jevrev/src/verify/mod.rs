@@ -109,7 +109,7 @@ pub struct Verifier {
 /// `Verifier::verify` retries failed model calls itself.
 fn http_client() -> Result<DynHttpClient, Error> {
     let http = reqwest::Client::builder()
-        .user_agent(format!("{}/{}", crate::APP_NAME, crate::APP_VERSION))
+        .user_agent(crate::USER_AGENT)
         .build()
         .context("HTTP")?;
     Ok(DynHttpClient::new(rig_reqwest::ReqwestClient::from(http)))

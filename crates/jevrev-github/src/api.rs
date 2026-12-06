@@ -1,7 +1,11 @@
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::time::Duration;
 
-use octocrab::Octocrab;
+use http::HeaderValue;
+use octocrab::service::middleware::auth_header::AuthHeaderLayer;
+use octocrab::service::middleware::base_uri::BaseUriLayer;
+use octocrab::service::middleware::reqwest_connector::ReqwestConnector;
+use octocrab::{AuthState, Octocrab, OctocrabBuilder};
 
 use crate::commit::{CommitSha, InvalidCommitSha, InvalidRef, Ref};
 use crate::credentials::Token;
@@ -10,6 +14,7 @@ use crate::repo::{GithubHost, GithubRepo};
 
 const DEFAULT_HOST: &str = "github.com";
 const DEFAULT_API: &str = "https://api.github.com";
+const UPLOADS: &str = "https://uploads.github.com";
 
 const ADD_FILE_THREAD: &str = "
 mutation($review: ID!, $path: String!, $body: String!) {
@@ -59,7 +64,8 @@ pub struct Client {
 
 #[derive(Debug)]
 pub enum Error {
-    Client(Box<octocrab::Error>),
+    Client(Box<reqwest::Error>),
+    Token(http::header::InvalidHeaderValue),
     Request {
         what: String,
         source: Box<octocrab::Error>,
@@ -85,6 +91,7 @@ impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Error::Client(_) => f.write_str("GitHub client"),
+            Error::Token(_) => f.write_str("the GitHub token cannot be sent in a header"),
             Error::Request { what, .. } | Error::Sha { what, .. } => f.write_str(what),
             Error::NoAuthor { number } => write!(f, "pull request {number}: it has no author"),
             Error::NoDefaultBranch => f.write_str("the default branch: the repository has none"),
@@ -101,7 +108,9 @@ impl std::fmt::Display for Error {
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Error::Client(source) | Error::Request { source, .. } => Some(source.as_ref()),
+            Error::Client(source) => Some(source.as_ref()),
+            Error::Token(source) => Some(source),
+            Error::Request { source, .. } => Some(source.as_ref()),
             Error::Sha { source, .. } => Some(source),
             Error::DefaultBranch(source) => Some(source),
             Error::Abandoned { source, .. } => Some(source.as_ref()),
@@ -204,6 +213,57 @@ struct SubmitReviewRequest {
     event: ReviewEvent,
 }
 
+/// What a client names itself to GitHub on every request, such as `name/version`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserAgent(HeaderValue);
+
+/// A user agent that is blank or cannot be sent in a header.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvalidUserAgent(String);
+
+impl std::fmt::Display for InvalidUserAgent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the user agent: {:?} is blank or not header text",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for InvalidUserAgent {}
+
+impl UserAgent {
+    pub fn try_new(text: &str) -> Result<UserAgent, InvalidUserAgent> {
+        match HeaderValue::from_str(text) {
+            Ok(value) if !text.trim().is_empty() => Ok(UserAgent(value)),
+            _ => Err(InvalidUserAgent(text.to_string())),
+        }
+    }
+}
+
+/// An octocrab client of the API at `base` that sends its requests through `http`. Built by hand
+/// because octocrab's own builder always names itself `octocrab`; here the only user agent is
+/// the one `http` sends.
+fn octocrab(http: &reqwest::Client, base: &url::Url, authorization: &HeaderValue) -> Octocrab {
+    let base: http::Uri = base.as_str().parse().expect("a URL is a URI");
+    let uploads = http::Uri::from_static(UPLOADS);
+    let built = OctocrabBuilder::new_empty()
+        .with_service(ReqwestConnector::new(http.clone()))
+        .with_layer(&BaseUriLayer::new(base.clone()))
+        .with_layer(&AuthHeaderLayer::new(
+            Some(authorization.clone()),
+            base,
+            uploads,
+        ))
+        .with_auth(AuthState::None)
+        .build();
+    match built {
+        Ok(octocrab) => octocrab,
+        Err(never) => match never {},
+    }
+}
+
 fn with_segments(url: &url::Url, segments: &[&str]) -> url::Url {
     let mut url = url.clone();
     url.path_segments_mut()
@@ -214,7 +274,12 @@ fn with_segments(url: &url::Url, segments: &[&str]) -> url::Url {
 }
 
 impl Client {
-    pub fn new(host: Option<GithubHost>, token: &Token) -> Result<Client, Error> {
+    /// A client of `host`, or of github.com, that names itself `user_agent` on every request.
+    pub fn new(
+        host: Option<GithubHost>,
+        token: &Token,
+        user_agent: &UserAgent,
+    ) -> Result<Client, Error> {
         let host = match host {
             Some(host) => host,
             None => GithubHost::try_new(DEFAULT_HOST).expect("a valid host"),
@@ -228,25 +293,23 @@ impl Client {
                 with_segments(host.url(), &["api"]),
             )
         };
-        let build = |base: &url::Url| {
-            Octocrab::builder()
-                .personal_token(token.as_str().to_string())
-                .base_uri(base.as_str())
-                .and_then(|builder| {
-                    builder
-                        .set_connect_timeout(Some(TIMEOUT))
-                        .set_read_timeout(Some(TIMEOUT))
-                        .build()
-                })
-                .map_err(|e| {
-                    tracing::error!("GitHub client: {e:?}");
-                    Error::Client(Box::new(e))
-                })
-        };
+        let http = reqwest::Client::builder()
+            .user_agent(user_agent.0.clone())
+            .connect_timeout(TIMEOUT)
+            .read_timeout(TIMEOUT)
+            .build()
+            .map_err(|e| {
+                tracing::error!("GitHub client: {e:?}");
+                Error::Client(Box::new(e))
+            })?;
+        let mut authorization =
+            HeaderValue::from_str(&format!("Bearer {}", token.as_str())).map_err(Error::Token)?;
+        authorization.set_sensitive(true);
+        let build = |base: &url::Url| octocrab(&http, base, &authorization);
         Ok(Client {
             host,
-            rest: build(&rest)?,
-            graphql: build(&graphql)?,
+            rest: build(&rest),
+            graphql: build(&graphql),
             rest_base: rest,
         })
     }
@@ -459,5 +522,53 @@ impl Client {
             .await
             .map_err(failed("submitting the review"))?;
         Ok(submitted.html_url)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::*;
+
+    #[test]
+    fn a_user_agent_is_header_text_and_not_blank() {
+        assert!(UserAgent::try_new("jevrev/0.1.0-dev+abc1234-dirty").is_ok());
+        for text in ["", "  ", "jevrev\n/1"] {
+            assert!(UserAgent::try_new(text).is_err(), "{text:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_names_only_the_given_user_agent_and_carries_the_token() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = url::Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let received = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut head = Vec::new();
+            let mut chunk = [0_u8; 4096];
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                let read = stream.read(&mut chunk).await.unwrap();
+                head.extend_from_slice(&chunk[..read]);
+            }
+            let reply = b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}";
+            stream.write_all(reply).await.unwrap();
+            String::from_utf8(head).unwrap().to_ascii_lowercase()
+        });
+        let http = reqwest::Client::builder()
+            .user_agent("jevrev/1.2.3")
+            .build()
+            .unwrap();
+        let client = octocrab(&http, &base, &HeaderValue::from_static("Bearer secret"));
+        let _: serde_json::Value = client.get("/user", None::<&()>).await.unwrap();
+        let head = received.await.unwrap();
+        let agents: Vec<&str> = head
+            .lines()
+            .filter(|line| line.starts_with("user-agent:"))
+            .collect();
+        assert_eq!(agents, ["user-agent: jevrev/1.2.3"], "{head}");
+        assert!(head.contains("authorization: bearer secret\r\n"), "{head}");
+        assert!(head.starts_with("get /user http/1.1\r\n"), "{head}");
     }
 }

@@ -2201,24 +2201,9 @@ dependencies = [
  "http",
  "hyper",
  "hyper-util",
- "log",
  "rustls",
- "rustls-native-certs",
  "tokio",
  "tokio-rustls",
- "tower-service",
-]
-
-[[package]]
-name = "hyper-timeout"
-version = "0.5.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2b90d566bffbce6a75bd8b09a05aa8c2cb1fabb6cb348f8840c9e4c90a0d83b0"
-dependencies = [
- "hyper",
- "hyper-util",
- "pin-project-lite",
- "tokio",
  "tower-service",
 ]
 
@@ -2486,10 +2471,15 @@ dependencies = [
 name = "jevrev-github"
 version = "0.1.0-dev"
 dependencies = [
+ "http",
  "nutype",
  "octocrab",
  "regex",
+ "reqwest",
+ "rustls",
  "serde",
+ "serde_json",
+ "tokio",
  "tracing",
  "url",
 ]
@@ -2840,14 +2830,11 @@ dependencies = [
  "http-body-util",
  "http-serde",
  "hyper",
- "hyper-rustls",
- "hyper-timeout",
  "hyper-util",
  "jiff",
  "percent-encoding",
  "pin-project",
  "reqwest",
- "rustls",
  "secrecy",
  "serde",
  "serde_json",
@@ -2855,7 +2842,6 @@ dependencies = [
  "serde_urlencoded",
  "sha2 0.10.9",
  "snafu",
- "tokio",
  "tower",
  "tower-http",
  "url",
@@ -3427,7 +3413,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "86c8de8f13bac4bb046743409c751e2343621c0293a805c143ede57c5c95c3f8"
 dependencies = [
  "aws-lc-rs",
- "log",
  "once_cell",
  "rustls-pki-types",
  "rustls-webpki",

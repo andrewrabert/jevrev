@@ -23,3 +23,10 @@ pub use anyhow::Error;
 
 pub const APP_NAME: &str = env!("CARGO_CRATE_NAME");
 pub const APP_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), env!("VERSION_SUFFIX"));
+/// What every HTTP client names itself: `APP_NAME/APP_VERSION`.
+pub const USER_AGENT: &str = concat!(
+    env!("CARGO_CRATE_NAME"),
+    "/",
+    env!("CARGO_PKG_VERSION"),
+    env!("VERSION_SUFFIX")
+);

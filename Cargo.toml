@@ -28,7 +28,7 @@ indexmap = { version = "2", features = ["serde"] }
 jiff = { version = "1", features = ["serde"] }
 minijinja = { version = "3", features = ["serde"] }
 nutype = { version = "0.8", features = ["regex", "serde"] }
-octocrab = { version = "0.55", default-features = false, features = ["default-client", "follow-redirect", "rustls", "rustls-aws-lc-rs", "timeout"] }
+octocrab = { version = "0.55", default-features = false, features = ["reqwest"] }
 postcard = { version = "1", features = ["use-std"] }
 redb = "5"
 regex = "1"

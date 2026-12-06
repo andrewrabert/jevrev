@@ -6,9 +6,16 @@ description = "GitHub client: repositories, pull requests, and review submission
 publish = false
 
 [dependencies]
+http.workspace = true
 nutype.workspace = true
 octocrab.workspace = true
 regex.workspace = true
+reqwest.workspace = true
 serde.workspace = true
 tracing.workspace = true
 url.workspace = true
+
+[dev-dependencies]
+rustls.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["io-util"] }

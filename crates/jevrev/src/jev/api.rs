@@ -282,7 +282,7 @@ impl Client {
         transport: Option<std::sync::Arc<dyn reqwest_middleware::Middleware>>,
     ) -> Result<Client, Error> {
         let mut builder = reqwest::Client::builder()
-            .user_agent(format!("{}/{}", crate::APP_NAME, crate::APP_VERSION))
+            .user_agent(crate::USER_AGENT)
             .redirect(reqwest::redirect::Policy::none());
         if let Timeout(Some(timeout)) = timeout {
             builder = builder.connect_timeout(timeout).read_timeout(timeout);

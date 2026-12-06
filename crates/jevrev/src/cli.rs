@@ -953,12 +953,17 @@ fn resolve_git(
     ))
 }
 
+/// What the GitHub client names itself.
+fn github_user_agent() -> Result<api::UserAgent, Error> {
+    Ok(api::UserAgent::try_new(crate::USER_AGENT)?)
+}
+
 async fn resolve_github(
     repo: &GithubRepo,
     selection: &GithubRequest,
     token: &Token,
 ) -> Result<(GitSource, Vec<String>, Arc<PackedCommits>), Error> {
-    let client = api::Client::new(Some(repo.host().clone()), token)?;
+    let client = api::Client::new(Some(repo.host().clone()), token, &github_user_agent()?)?;
     let selection = github_selection(selection, &client, repo).await?;
     let commits = match &selection {
         GithubSelection::Rev(rev) => fetched(repo, token, &[&rev.commit]).await?,
@@ -1345,6 +1350,7 @@ async fn run(cli: Cli) -> Result<u8, Error> {
             let client = api::Client::new(
                 github_host.or_else(|| environment.github_host.clone()),
                 &token,
+                &github_user_agent()?,
             )?;
             let selection = match (rev, diff, pr) {
                 (None, None, None) => GithubRequest::DefaultBranch,
