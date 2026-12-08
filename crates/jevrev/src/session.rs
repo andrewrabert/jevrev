@@ -11,7 +11,7 @@ use rig_agent::run::AgentRun;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::jev::cache::{self, Cache};
+use crate::decision::cache::{self, Cache};
 use crate::rules::RuleFile;
 use crate::{Error, scan};
 use jevrev_git::{DiffRange, GitDiff, GitDiffSpec, GitDiffToDisk, GitRev, GitRevision};
@@ -37,7 +37,7 @@ pub struct Judgment {
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct Finding {
     pub finding: scan::Finding,
-    /// The finding's number in its session, from 1, which the verifying model names it by.
+    /// The finding's number in its session, from 1, which the agent model names it by.
     #[serde(skip)]
     pub index: NonZeroU64,
     pub judgment: Option<Judgment>,
@@ -274,7 +274,7 @@ impl std::fmt::Display for Request {
 
 /// The model that judges a session's findings, as rig names it: `vendor/model`. Never a key.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct Verification {
+pub struct AgentModel {
     pub model: String,
 }
 
@@ -288,10 +288,10 @@ pub struct Header {
     pub rules: Vec<PathBuf>,
     pub include: Vec<String>,
     pub exclude: Vec<String>,
-    /// The jev model asked.
-    pub jev_model: String,
-    /// The model that judges the findings, or none when the run skips verification.
-    pub verification: Option<Verification>,
+    /// The decision model asked.
+    pub decision_model: String,
+    /// The model that judges the findings, or none when the run skips the agent.
+    pub agent_model: Option<AgentModel>,
 }
 
 /// What a session saves once its source is resolved: the path on disk, or the commits and the
@@ -331,9 +331,9 @@ pub enum Stage {
     /// Its source is not resolved yet.
     Source,
     /// Jev has not answered every question yet.
-    Jev,
+    Decision,
     /// The findings, some without a verdict.
-    Judging {
+    Agent {
         confirmed: usize,
         rejected: usize,
         pending: usize,
@@ -347,8 +347,8 @@ impl std::fmt::Display for Stage {
         match self {
             Stage::Rules => f.write_str("reading the rule sets"),
             Stage::Source => f.write_str("reading the source"),
-            Stage::Jev => f.write_str("asking jev"),
-            Stage::Judging {
+            Stage::Decision => f.write_str("asking jev"),
+            Stage::Agent {
                 confirmed,
                 rejected,
                 pending,
@@ -382,9 +382,9 @@ const PACK: TableDefinition<(), &[u8]> = TableDefinition::new("pack");
 const SUMMARY: TableDefinition<(), &str> = TableDefinition::new("summary");
 const FINDINGS: TableDefinition<u64, &[u8]> = TableDefinition::new("findings");
 const VERDICTS: TableDefinition<u64, &[u8]> = TableDefinition::new("verdicts");
-/// The verifying model's run, saved as rig's JSON. The JSON keeps each provider response as the
+/// The agent model's run, saved as rig's JSON. The JSON keeps each provider response as the
 /// provider sent it.
-const VERIFY_RUN: TableDefinition<(), &str> = TableDefinition::new("verify_run");
+const AGENT_RUN: TableDefinition<(), &str> = TableDefinition::new("agent_run");
 
 /// The directory of every session.
 #[derive(Debug, Clone)]
@@ -539,11 +539,11 @@ impl Session {
         self.read(|read| one(read, HEADER, decode)?.ok_or_else(|| anyhow!("no header")))
     }
 
-    /// Records `verification` as the model the session's findings are judged by from now on, or
+    /// Records `agent_model` as the model the session's findings are judged by from now on, or
     /// that none judges them.
-    pub fn set_verification(&self, verification: Option<&Verification>) -> Result<(), Error> {
+    pub fn set_agent_model(&self, agent_model: Option<&AgentModel>) -> Result<(), Error> {
         let mut header = self.header()?;
-        header.verification = verification.cloned();
+        header.agent_model = agent_model.cloned();
         self.write(|write| {
             write
                 .open_table(HEADER)?
@@ -696,20 +696,20 @@ impl Session {
         write.commit().map_err(|e| stored(e.into()))
     }
 
-    /// The verifying model's run as last saved, to carry on from where it stopped.
-    pub fn verify_run(&self) -> Result<Option<AgentRun>, Error> {
+    /// The agent model's run as last saved, to carry on from where it stopped.
+    pub fn agent_run(&self) -> Result<Option<AgentRun>, Error> {
         self.read(|read| {
-            one(read, VERIFY_RUN, |json| {
-                serde_json::from_str(json).context("the saved verification run does not load")
+            one(read, AGENT_RUN, |json| {
+                serde_json::from_str(json).context("the saved agent run does not load")
             })
         })
     }
 
-    /// Saves `run` as the verifying model's run, in place of the one saved before.
-    pub fn save_verify_run(&self, run: &AgentRun) -> Result<(), Error> {
-        let json = serde_json::to_string(run).context("the verification run does not encode")?;
+    /// Saves `run` as the agent model's run, in place of the one saved before.
+    pub fn save_agent_run(&self, run: &AgentRun) -> Result<(), Error> {
+        let json = serde_json::to_string(run).context("the agent run does not encode")?;
         self.write(|write| {
-            write.open_table(VERIFY_RUN)?.insert((), json.as_str())?;
+            write.open_table(AGENT_RUN)?.insert((), json.as_str())?;
             Ok(())
         })
     }
@@ -723,7 +723,7 @@ impl Session {
             return Ok(Stage::Source);
         }
         let Some((_, review)) = self.review()? else {
-            return Ok(Stage::Jev);
+            return Ok(Stage::Decision);
         };
         let confirmed = review.count(Verdict::Confirmed);
         let rejected = review.count(Verdict::Rejected);
@@ -732,7 +732,7 @@ impl Session {
                 confirmed,
                 rejected,
             },
-            pending => Stage::Judging {
+            pending => Stage::Agent {
                 confirmed,
                 rejected,
                 pending,

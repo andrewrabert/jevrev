@@ -1,4 +1,4 @@
-//! The verifying model's tools: reading the scanned source, and judging the review's findings.
+//! The agent model's tools: reading the scanned source, and judging the review's findings.
 
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;

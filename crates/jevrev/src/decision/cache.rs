@@ -9,7 +9,7 @@ use redb::{ConcurrencyMode, Database, ReadableDatabase, ReadableTable, TableDefi
 use sha2::{Digest, Sha256};
 
 use crate::Error;
-use crate::jev::api::{Model, Probability, Question};
+use crate::decision::api::{Model, Probability, Question};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CacheFile(PathBuf);

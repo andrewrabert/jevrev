@@ -13,24 +13,24 @@ use jevrev_github::credentials::Token;
 use jevrev_github::pull_request::GithubPullRequest;
 use jevrev_github::repo::{GithubHost, GithubRepo, GithubRepoName};
 
+use crate::agent::{self, Agent};
+use crate::decision::{
+    self,
+    api::{ApiKey, BaseUrl, Model, Timeout},
+    cache::{Cache, CacheFile},
+};
 use crate::disk::{Disk, IgnoreFiles};
 use crate::files::{self, ReadTextError};
 use crate::git_files::{self, GitFiles};
 use crate::github_fetch as fetch;
 use crate::gitignore::Spec;
-use crate::jev::{
-    self,
-    api::{ApiKey, BaseUrl, Model, Timeout},
-    cache::{Cache, CacheFile},
-};
 use crate::scan::{self, Concurrency, Coverage, ScanError, ScanScope};
 use crate::session::{
-    GitRequest, GitSource, GithubRequest, GithubSelection, Header, LocalSelection, Request,
-    Resolved, Review, SavedSource, Session, SessionId, Sessions, Source, Verdict, Verification,
+    AgentModel, GitRequest, GitSource, GithubRequest, GithubSelection, Header, LocalSelection,
+    Request, Resolved, Review, SavedSource, Session, SessionId, Sessions, Source, Verdict,
 };
 use crate::source_path::SourcePath;
 use crate::templates::Templates;
-use crate::verify::{self, Verifier};
 use crate::{Error, output};
 use jevrev_git::{
     DiffBase, DiffRange, GitDiff, GitDiffSpec, GitDiffToDisk, GitObjectId, GitRepo, GitRev,
@@ -45,13 +45,13 @@ const ENV_FILE: &str = "JEVREV_ENV_FILE";
 const RULES: &str = "JEVREV_RULES";
 const API_KEY: &str = "TYPESAFE_API_KEY";
 const BASE_URL: &str = "TYPESAFE_BASE_URL";
-const MODEL: &str = "TYPESAFE_DEFAULT_MODEL";
+const DECISION_MODEL: &str = "TYPESAFE_DEFAULT_MODEL";
 const TIMEOUT: &str = "TYPESAFE_TIMEOUT";
 const CONCURRENCY: &str = "JEVREV_CONCURRENCY";
 const CACHE: &str = "JEVREV_CACHE";
 const GITHUB_HOST: &str = "GITHUB_HOST";
 const GITHUB_TOKEN: &str = "GITHUB_TOKEN";
-const VERIFY_MODEL: &str = "JEVREV_VERIFY_MODEL";
+const AGENT_MODEL: &str = "JEVREV_AGENT_MODEL";
 
 fn after_help() -> String {
     format!(
@@ -158,7 +158,7 @@ enum Command {
         #[command(flatten)]
         scan: ScanArgs,
     },
-    /// Continue a session where it stopped, with its saved rule sets, source, jev model and patterns, and print the confirmed findings. The judging model is chosen afresh, as for a scan
+    /// Continue a session where it stopped, with its saved rule sets, source, decision model and patterns, and print the confirmed findings. The judging model is chosen afresh, as for a scan
     Resume {
         #[arg(long, value_name = "ID", value_parser = OsStringValueParser::new().try_map(SessionId::try_new), help = "The session's id")]
         session: SessionId,
@@ -208,8 +208,8 @@ struct ScanArgs {
         help = format!("Directory of rule sets jev-scan reviews against; repeat for more directories; replaces {RULES}, a list of directories in the system's path-list syntax [env: {RULES}]")
     )]
     rules: Vec<PathBuf>,
-    #[arg(long, value_parser = OsStringValueParser::new().try_map(Model::try_new), help = format!("Jev model to ask [default: jev-latest] [env: {MODEL}]"))]
-    model: Option<Model>,
+    #[arg(long, help_heading = "Decision", value_parser = OsStringValueParser::new().try_map(Model::try_new), help = format!("Decision model to ask [default: jev-latest] [env: {DECISION_MODEL}]"))]
+    decision_model: Option<Model>,
     /// Scan only files PATTERN matches, in gitignore syntax relative to the source; repeat for more patterns, any of which may match
     #[arg(short = 'i', long, value_name = "PATTERN", action = clap::ArgAction::Append)]
     include: Vec<String>,
@@ -226,15 +226,15 @@ struct ScanArgs {
 /// How a session is run, whether started or resumed.
 #[derive(Debug, clap::Args)]
 struct RunArgs {
-    #[arg(long, value_parser = OsStringValueParser::new().try_map(ApiKey::try_new), help = format!("TypeSafe API key [env: {API_KEY}]"))]
+    #[arg(long, help_heading = "Decision", value_parser = OsStringValueParser::new().try_map(ApiKey::try_new), help = format!("TypeSafe API key [env: {API_KEY}]"))]
     api_key: Option<ApiKey>,
-    #[arg(long, value_parser = OsStringValueParser::new().try_map(BaseUrl::try_new), help = format!("TypeSafe API base URL, an absolute URL [default: https://api.typesafe.ai] [env: {BASE_URL}]"))]
+    #[arg(long, help_heading = "Decision", value_parser = OsStringValueParser::new().try_map(BaseUrl::try_new), help = format!("TypeSafe API base URL, an absolute URL [default: https://api.typesafe.ai] [env: {BASE_URL}]"))]
     base_url: Option<BaseUrl>,
-    #[arg(long, value_parser = OsStringValueParser::new().try_map(Timeout::try_new), help = format!("Seconds each request to the TypeSafe API may take; inf for no limit [default: 90] [env: {TIMEOUT}]"))]
+    #[arg(long, help_heading = "Decision", value_parser = OsStringValueParser::new().try_map(Timeout::try_new), help = format!("Seconds each request to the TypeSafe API may take; inf for no limit [default: 90] [env: {TIMEOUT}]"))]
     timeout: Option<Timeout>,
-    #[arg(short, long, value_name = "N", value_parser = OsStringValueParser::new().try_map(Concurrency::try_new), help = format!("Most jev requests in flight at once [default: {}] [env: {CONCURRENCY}]", Concurrency::default()))]
+    #[arg(short, long, help_heading = "Decision", value_name = "N", value_parser = OsStringValueParser::new().try_map(Concurrency::try_new), help = format!("Most jev requests in flight at once [default: {}] [env: {CONCURRENCY}]", Concurrency::default()))]
     concurrency: Option<Concurrency>,
-    #[arg(long, value_name = "FILE", value_parser = OsStringValueParser::new().try_map(CacheFile::try_new), help = format!("Database file of a jev response cache shared by every session, created as needed; each session keeps its own answers regardless [env: {CACHE}]"))]
+    #[arg(long, help_heading = "Decision", value_name = "FILE", value_parser = OsStringValueParser::new().try_map(CacheFile::try_new), help = format!("Database file of a jev response cache shared by every session, created as needed; each session keeps its own answers regardless [env: {CACHE}]"))]
     cache: Option<CacheFile>,
     /// Exit 0 even when findings are confirmed
     #[arg(long)]
@@ -245,17 +245,17 @@ struct RunArgs {
     /// Print the confirmed findings as a listing, the whole review as JSON, or the confirmed findings as markdown [default: text]
     #[arg(long, value_enum, default_value_t = Format::Text, hide_default_value = true)]
     format: Format,
-    #[command(flatten)]
-    verify: VerifyArgs,
+    #[command(flatten, next_help_heading = "Agent")]
+    agent: AgentArgs,
 }
 
 #[derive(Debug, clap::Args)]
-struct VerifyArgs {
-    #[arg(long, value_name = "VENDOR/MODEL", value_parser = OsStringValueParser::new().try_map(verify::ModelReference::try_new), help = format!("Model that judges the findings, as rig names it, such as anthropic/claude-opus-5-5, openai/gpt-5, llamacpp/qwen3 or chatgpt/gpt-6.2-sol; its key and base URL are read from its vendor's own variables, such as ANTHROPIC_API_KEY and OPENAI_BASE_URL, and chatgpt's from the sign-in of auth login when CHATGPT_ACCESS_TOKEN is unset [env: {VERIFY_MODEL}]"))]
-    verify_model: Option<verify::ModelReference>,
+struct AgentArgs {
+    #[arg(long, value_name = "VENDOR/MODEL", value_parser = OsStringValueParser::new().try_map(agent::ModelReference::try_new), help = format!("Model that judges the findings, as rig names it, such as anthropic/claude-opus-5-5, openai/gpt-5, llamacpp/qwen3 or chatgpt/gpt-6.2-sol; its key and base URL are read from its vendor's own variables, such as ANTHROPIC_API_KEY and OPENAI_BASE_URL, and chatgpt's from the sign-in of auth login when CHATGPT_ACCESS_TOKEN is unset [env: {AGENT_MODEL}]"))]
+    agent_model: Option<agent::ModelReference>,
     /// Ask no model to judge the findings, and report every finding jev gave that has no rejection
-    #[arg(long, conflicts_with = "verify_model")]
-    skip_verify: bool,
+    #[arg(long, conflicts_with = "agent_model")]
+    skip_agent: bool,
 }
 
 /// How a session runs, resolved from its flags and the environment.
@@ -294,7 +294,11 @@ impl RunArgs {
 
 impl Run {
     /// The jev client of `session`: its answers are kept in the session, and in the --cache.
-    fn jev_client(&self, session: &Session, model: &str) -> Result<jev::api::Client, Error> {
+    fn decision_client(
+        &self,
+        session: &Session,
+        model: &str,
+    ) -> Result<decision::api::Client, Error> {
         let api_key = self
             .api_key
             .clone()
@@ -303,7 +307,7 @@ impl Run {
         if let Some(file) = &self.cache {
             caches.push(Cache::open(file)?);
         }
-        jev::api::Client::new(
+        decision::api::Client::new(
             api_key,
             &self.base_url,
             Model::try_new(model)?,
@@ -314,27 +318,22 @@ impl Run {
     }
 }
 
-impl VerifyArgs {
-    /// The model that judges the findings and its connection, or none with --skip-verify.
-    fn verifier(
-        &self,
-        environment: &Environment,
-    ) -> Result<Option<(Verification, Verifier)>, Error> {
-        if self.skip_verify {
+impl AgentArgs {
+    /// The model that judges the findings and its connection, or none with --skip-agent.
+    fn agent(&self, environment: &Environment) -> Result<Option<(AgentModel, Agent)>, Error> {
+        if self.skip_agent {
             return Ok(None);
         }
         let reference = self
-            .verify_model
+            .agent_model
             .as_ref()
-            .or(environment.verify_model.as_ref())
-            .ok_or_else(|| {
-                anyhow!("Give --verify-model or --skip-verify, or set {VERIFY_MODEL}.")
-            })?;
-        let verifier = Verifier::connect(reference, &verify::Credentials::in_config_dir()?)?;
-        let verification = Verification {
+            .or(environment.agent_model.as_ref())
+            .ok_or_else(|| anyhow!("Give --agent-model or --skip-agent, or set {AGENT_MODEL}."))?;
+        let agent = Agent::connect(reference, &agent::Credentials::in_config_dir()?)?;
+        let agent_model = AgentModel {
             model: reference.to_string(),
         };
-        Ok(Some((verification, verifier)))
+        Ok(Some((agent_model, agent)))
     }
 }
 
@@ -386,13 +385,13 @@ struct Environment {
     rules: Option<Vec<PathBuf>>,
     api_key: Option<ApiKey>,
     base_url: Option<BaseUrl>,
-    model: Option<Model>,
+    decision_model: Option<Model>,
     timeout: Option<Timeout>,
     concurrency: Option<Concurrency>,
     cache: Option<CacheFile>,
     github_host: Option<GithubHost>,
     github_token: Option<Token>,
-    verify_model: Option<verify::ModelReference>,
+    agent_model: Option<agent::ModelReference>,
 }
 
 impl Environment {
@@ -407,13 +406,13 @@ impl Environment {
             rules: std::env::var_os(RULES).map(|value| std::env::split_paths(&value).collect()),
             api_key: variable(API_KEY, ApiKey::try_new)?,
             base_url: variable(BASE_URL, BaseUrl::try_new)?,
-            model: variable(MODEL, Model::try_new)?,
+            decision_model: variable(DECISION_MODEL, Model::try_new)?,
             timeout: variable(TIMEOUT, Timeout::try_new)?,
             concurrency: variable(CONCURRENCY, Concurrency::try_new)?,
             cache: variable(CACHE, CacheFile::try_new)?,
             github_host: variable(GITHUB_HOST, GithubHost::try_new)?,
             github_token: variable(GITHUB_TOKEN, Token::try_new)?,
-            verify_model: variable(VERIFY_MODEL, verify::ModelReference::try_new)?,
+            agent_model: variable(AGENT_MODEL, agent::ModelReference::try_new)?,
         })
     }
 }
@@ -588,7 +587,7 @@ async fn start(
     if run.api_key.is_none() {
         bail!("Give --api-key or set {API_KEY}.");
     }
-    let (verification, verifier) = scan.run.verify.verifier(environment)?.unzip();
+    let (agent_model, agent) = scan.run.agent.agent(environment)?.unzip();
     if let Some((_, out)) = &checkout {
         checkout_dir(out)?;
     }
@@ -598,13 +597,13 @@ async fn start(
         rules,
         include: scope.include,
         exclude: scope.exclude,
-        jev_model: scan
-            .model
-            .or_else(|| environment.model.clone())
+        decision_model: scan
+            .decision_model
+            .or_else(|| environment.decision_model.clone())
             .unwrap_or_default()
             .as_str()
             .to_string(),
-        verification,
+        agent_model,
     };
     let session = Sessions::in_data_dir()?.create(&header)?;
     eprintln!("session {}", session.id());
@@ -616,9 +615,9 @@ async fn start(
         }
         proceed(
             &session,
-            &header.jev_model,
+            &header.decision_model,
             &run,
-            verifier.as_ref(),
+            agent.as_ref(),
             selection,
             &coverage,
             &name,
@@ -637,10 +636,10 @@ async fn resume(
 ) -> Result<u8, Error> {
     let session = Sessions::in_data_dir()?.open(id)?;
     let mut header = session.header()?;
-    let (verification, verifier) = run.verify.verifier(environment)?.unzip();
-    if verification != header.verification {
-        session.set_verification(verification.as_ref())?;
-        header.verification = verification;
+    let (agent_model, agent) = run.agent.agent(environment)?.unzip();
+    if agent_model != header.agent_model {
+        session.set_agent_model(agent_model.as_ref())?;
+        header.agent_model = agent_model;
     }
     let ran = async {
         let rule_files = match session.rules()? {
@@ -670,9 +669,9 @@ async fn resume(
             .map_err(scan_error)?;
         proceed(
             &session,
-            &header.jev_model,
+            &header.decision_model,
             &run.resolve(environment),
-            verifier.as_ref(),
+            agent.as_ref(),
             selection,
             &coverage,
             &name,
@@ -690,13 +689,13 @@ fn resume_hint(id: SessionId) -> String {
 }
 
 /// Runs the rest of `session` and prints its review. Jev is asked about `selection` only when
-/// the session holds no findings yet. Then `verifier`, when there is one, judges each finding that
+/// the session holds no findings yet. Then `agent`, when there is one, judges each finding that
 /// has no verdict.
 async fn proceed(
     session: &Session,
-    jev_model: &str,
+    decision_model: &str,
     run: &Run,
-    verifier: Option<&Verifier>,
+    agent: Option<&Agent>,
     selection: scan::Selection<'_, ScannedFiles>,
     coverage: &Coverage,
     name: &str,
@@ -705,21 +704,21 @@ async fn proceed(
     let summary = match session.review()? {
         Some((summary, _)) => summary,
         None => {
-            let client = run.jev_client(session, jev_model)?;
+            let client = run.decision_client(session, decision_model)?;
             let (found, summary) =
-                run_jev_scan(selection, &client, run.concurrency, coverage, name).await?;
+                run_decision_scan(selection, &client, run.concurrency, coverage, name).await?;
             session.save_findings(&found, &summary)?;
             summary
         }
     };
-    let review = match verifier {
-        Some(verifier) => verifier.verify(session, files).await?,
+    let review = match agent {
+        Some(agent) => agent.verify(session, files).await?,
         None => match session.review()? {
             Some((_, review)) => review,
             None => bail!("the session holds no findings"),
         },
     };
-    let reported = print_review(&review, verifier.is_some(), &summary, run.format, run.quiet)?;
+    let reported = print_review(&review, agent.is_some(), &summary, run.format, run.quiet)?;
     Ok(exit_status(reported, run.exit_zero))
 }
 
@@ -1066,9 +1065,9 @@ fn git_source(
 
 /// Asks jev about every state of the files of `selection`; its findings and the scan's summary. Every answer
 /// jev gives is kept in the client's caches, even when the scan fails.
-async fn run_jev_scan(
+async fn run_decision_scan(
     selection: scan::Selection<'_, impl files::Source>,
-    client: &jev::api::Client,
+    client: &decision::api::Client,
     concurrency: Concurrency,
     coverage: &Coverage,
     name: &str,
@@ -1228,13 +1227,13 @@ async fn fetched(
     Ok(Arc::new(PackedCommits::new(pack)?))
 }
 
-async fn cmd_auth(action: AuthAction, credentials: &verify::Credentials) -> Result<u8, Error> {
+async fn cmd_auth(action: AuthAction, credentials: &agent::Credentials) -> Result<u8, Error> {
     let text = match action {
         AuthAction::Login { device_code } => {
-            verify::chatgpt_login(credentials, device_code).await?;
+            agent::chatgpt_login(credentials, device_code).await?;
             "Signed in to ChatGPT.".to_string()
         }
-        AuthAction::Logout => if verify::chatgpt_logout(credentials).await? {
+        AuthAction::Logout => if agent::chatgpt_logout(credentials).await? {
             "Signed out of ChatGPT."
         } else {
             "Not signed in to ChatGPT."
@@ -1247,7 +1246,7 @@ async fn cmd_auth(action: AuthAction, credentials: &verify::Credentials) -> Resu
             } else {
                 "Not signed in to ChatGPT.".to_string()
             }];
-            for name in verify::chatgpt_token_variables() {
+            for name in agent::chatgpt_token_variables() {
                 if std::env::var_os(name).is_some_and(|value| !value.is_empty()) {
                     lines.push(format!(
                         "{name} is set, and is used instead of the sign-in."
@@ -1267,8 +1266,8 @@ fn cmd_sessions() -> Result<u8, Error> {
         match listed.state {
             Ok((header, stage)) => {
                 let model = header
-                    .verification
-                    .map_or_else(|| "no verify model".to_string(), |v| v.model);
+                    .agent_model
+                    .map_or_else(|| "no agent model".to_string(), |v| v.model);
                 out.push_str(&format!(
                     "{}  {}  {stage}  {}  ({model})\n",
                     listed.id, header.created, header.request
@@ -1289,7 +1288,7 @@ fn cmd_show(id: SessionId, format: Format) -> Result<u8, Error> {
             crate::APP_NAME
         );
     };
-    let verified = session.header()?.verification.is_some();
+    let verified = session.header()?.agent_model.is_some();
     print_review(&review, verified, &summary, format, false)?;
     Ok(EXIT_CLEAN)
 }
@@ -1375,7 +1374,7 @@ async fn run(cli: Cli) -> Result<u8, Error> {
         } => resume(session, &run, github_token(token).as_ref(), &environment).await,
         Command::Sessions => cmd_sessions(),
         Command::Show { session, format } => cmd_show(session, format),
-        Command::Auth { action } => cmd_auth(action, &verify::Credentials::in_config_dir()?).await,
+        Command::Auth { action } => cmd_auth(action, &agent::Credentials::in_config_dir()?).await,
     }
 }
 

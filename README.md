@@ -12,12 +12,12 @@ export JEVREV_RULES=~/rules/python:~/rules/prose
 
 jevrev asks jev whether code breaks the rules in your rule sets. A rule set is a YAML file of rules, each describing a defect with examples of code that has it and code that doesn't. `JEVREV_RULES` lists directories of rule sets, separated by `:`. Each rule set has a `when:` block that names the files it applies to, so a scan of a whole repo checks each file only against the rule sets that match it. [example_rules](example_rules) holds examples.
 
-A model judges jev's findings, unless `--skip-verify` is given; see [The model that judges the findings](#the-model-that-judges-the-findings). To scan GitHub, jevrev needs a GitHub token. See [GitHub](#github).
+A model judges jev's findings, unless `--skip-agent` is given; see [The model that judges the findings](#the-model-that-judges-the-findings). To scan GitHub, jevrev needs a GitHub token. See [GitHub](#github).
 
 ## Run a scan
 
 ```sh
-export JEVREV_VERIFY_MODEL=anthropic/claude-opus-5-5 ANTHROPIC_API_KEY=...
+export JEVREV_AGENT_MODEL=anthropic/claude-opus-5-5 ANTHROPIC_API_KEY=...
 jevrev scan src
 ```
 
@@ -27,9 +27,9 @@ jevrev exits 0 with no confirmed findings, 1 with confirmed findings, and 2 on a
 
 ### The model that judges the findings
 
-`--verify-model` or `JEVREV_VERIFY_MODEL` names it as [rig](https://github.com/0xPlaygrounds/rig) does, `VENDOR/MODEL`: such as `anthropic/claude-opus-5-5`, `openai/gpt-5`, `ollama/qwen3:4b`, `llamacpp/qwen3` or `chatgpt/gpt-6.2-sol`. rig connects it, reading its key and base URL from its vendor's own variables, such as `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` and `OPENAI_BASE_URL`, or `LLAMACPP_API_BASE_URL`; a missing key names the variables it tried. A local server's model need not be in rig's catalog, and needs no key.
+`--agent-model` or `JEVREV_AGENT_MODEL` names it as [rig](https://github.com/0xPlaygrounds/rig) does, `VENDOR/MODEL`: such as `anthropic/claude-opus-5-5`, `openai/gpt-5`, `ollama/qwen3:4b`, `llamacpp/qwen3` or `chatgpt/gpt-6.2-sol`. rig connects it, reading its key and base URL from its vendor's own variables, such as `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` and `OPENAI_BASE_URL`, or `LLAMACPP_API_BASE_URL`; a missing key names the variables it tried. A local server's model need not be in rig's catalog, and needs no key.
 
-`--skip-verify` asks no model: the scan stops once jev has answered, and reports every finding that no verdict rejects, so each of jev's findings in a new scan. Such findings count as confirmed ones do for the exit status, and `--format md` lists them with no reason. It conflicts with `--verify-model`, and wins over `JEVREV_VERIFY_MODEL`.
+`--skip-agent` asks no model: the scan stops once jev has answered, and reports every finding that no verdict rejects, so each of jev's findings in a new scan. Such findings count as confirmed ones do for the exit status, and `--format md` lists them with no reason. It conflicts with `--agent-model`, and wins over `JEVREV_AGENT_MODEL`.
 
 `chatgpt` reaches the models of a ChatGPT subscription, as Codex reaches them, with `CHATGPT_ACCESS_TOKEN` when it is set, else with the sign-in of `jevrev auth login`. This uses ChatGPT's private Codex backend, which OpenAI does not document for other programs and may change.
 
@@ -45,7 +45,7 @@ The sign-in is kept in jevrev's directory of the user's configuration directory,
 
 Every scan starts a session and prints its id on stderr, as `session ID`, before it does anything else. A session is a file in jevrev's directory of the user's data directory, such as `~/.local/share/jevrev/sessions/ID.redb`, and keeps each step of the scan as it is taken:
 
-1. The command and its flags, the jev model, and the model that judges the findings. No key is kept.
+1. The command and its flags, the decision model, and the model that judges the findings. No key is kept.
 2. The full text of every rule set, read once from `--rules` or `JEVREV_RULES`.
 3. The scanned source as resolved: the commit ids a revision, a diff or a pull request named, and the commits themselves.
 4. Each jev answer, as it arrives.
@@ -58,9 +58,9 @@ A scan that fails, or is stopped at any point, goes on where it stopped:
 jevrev resume --session ID
 ```
 
-A resume uses the session's rule sets, source, jev model and `--include` and `--exclude` patterns, and asks jev only the questions it has no answer to. It chooses the model that judges the findings afresh, from `--verify-model` or `JEVREV_VERIFY_MODEL`, or none with `--skip-verify`, as a scan does; the session records the model each run used, but a resume never reuses it. It needs the keys again: `TYPESAFE_API_KEY` while jev has questions left, the model's key, and a GitHub token while a `scan-github` session has not fetched its commits. A `scan` of files on disk reads them again, as they are then.
+A resume uses the session's rule sets, source, decision model and `--include` and `--exclude` patterns, and asks jev only the questions it has no answer to. It chooses the model that judges the findings afresh, from `--agent-model` or `JEVREV_AGENT_MODEL`, or none with `--skip-agent`, as a scan does; the session records the model each run used, but a resume never reuses it. It needs the keys again: `TYPESAFE_API_KEY` while jev has questions left, the model's key, and a GitHub token while a `scan-github` session has not fetched its commits. A `scan` of files on disk reads them again, as they are then.
 
-`jevrev sessions` lists the sessions, oldest first: each one's id, start, stage and command. `jevrev show --session ID` prints a session's findings as a scan does, with `--format`; while findings still wait for a verdict, it shows the verdicts given so far, and for a session last run with `--skip-verify` also the findings without a verdict. A session can be listed and shown while it runs. jevrev never deletes a session; to remove one, delete its file.
+`jevrev sessions` lists the sessions, oldest first: each one's id, start, stage and command. `jevrev show --session ID` prints a session's findings as a scan does, with `--format`; while findings still wait for a verdict, it shows the verdicts given so far, and for a session last run with `--skip-agent` also the findings without a verdict. A session can be listed and shown while it runs. jevrev never deletes a session; to remove one, delete its file.
 
 ## Choose what to scan
 
@@ -102,14 +102,14 @@ No scan writes to the code it reads. `scan-git` and `scan-github` read the code 
 | `--format` | | `text`, the confirmed findings [default]; `json`, the whole review; or `md`, the confirmed findings as markdown. |
 | `--api-key` | `TYPESAFE_API_KEY` | TypeSafe API key. Required. |
 | `--base-url` | `TYPESAFE_BASE_URL` | TypeSafe API URL. |
-| `--model` | `TYPESAFE_DEFAULT_MODEL` | Jev model to ask. |
+| `--decision-model` | `TYPESAFE_DEFAULT_MODEL` | Decision model to ask. |
 | `--timeout` | `TYPESAFE_TIMEOUT` | Seconds each request may take, 90 by default. `inf` means no limit. |
 | `-c`/`--concurrency N` | `JEVREV_CONCURRENCY` | Most jev requests in flight at once, 8 by default. |
 | `--cache` | `JEVREV_CACHE` | A jev response cache shared by every session. Each session keeps its own answers regardless. |
-| `--verify-model VENDOR/MODEL` | `JEVREV_VERIFY_MODEL` | The model that judges the findings. Required without `--skip-verify`. See [The model that judges the findings](#the-model-that-judges-the-findings). |
-| `--skip-verify` | | Ask no model to judge the findings, and report every finding no verdict rejects. Conflicts with `--verify-model`. |
+| `--agent-model VENDOR/MODEL` | `JEVREV_AGENT_MODEL` | The model that judges the findings. Required without `--skip-agent`. See [The model that judges the findings](#the-model-that-judges-the-findings). |
+| `--skip-agent` | | Ask no model to judge the findings, and report every finding no verdict rejects. Conflicts with `--agent-model`. |
 
-`resume` takes `--api-key`, `--base-url`, `--timeout`, `--concurrency`, `--cache`, `--exit-zero`, `--quiet`, `--format`, `--verify-model` and `--skip-verify`, and reads the same variables a scan does.
+`resume` takes `--api-key`, `--base-url`, `--timeout`, `--concurrency`, `--cache`, `--exit-zero`, `--quiet`, `--format`, `--agent-model` and `--skip-agent`, and reads the same variables a scan does.
 
 `--env-file` or `JEVREV_ENV_FILE` names a dotenv file of the variables above, and of the model's, such as `ANTHROPIC_API_KEY`. A flag wins over the environment, and a variable set in the environment wins over the file.
 

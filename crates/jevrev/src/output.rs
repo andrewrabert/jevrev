@@ -1,6 +1,6 @@
 use anstyle::{AnsiColor, Color, Effects, Style};
 
-use crate::jev::api::Probability;
+use crate::decision::api::Probability;
 use crate::session::{Finding, Review, Source, Verdict};
 use crate::templates::{ReportRule, Templates, by_rule};
 

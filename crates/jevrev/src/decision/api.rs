@@ -10,8 +10,8 @@ use jevrev_typesafe::{
 };
 
 use crate::Error;
-use crate::jev::ask::{Criteria, Instructions};
-use crate::jev::cache::{Cache, CacheKey};
+use crate::decision::ask::{Criteria, Instructions};
+use crate::decision::cache::{Cache, CacheKey};
 use crate::scan::Concurrency;
 
 /// The most characters of a jev error that are shown.
@@ -361,11 +361,11 @@ mod tests {
     use redb::{ConcurrencyMode, Database, ReadableDatabase, ReadableTable, TableDefinition};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    use crate::jev::api::{
+    use crate::decision::api::{
         ApiKey, BaseUrl, Client, Model, NoulAnswer, Probability, Question, Questions, Timeout,
     };
-    use crate::jev::ask::{Criteria, Instructions};
-    use crate::jev::cache::{Cache, CacheFile, CacheKey};
+    use crate::decision::ask::{Criteria, Instructions};
+    use crate::decision::cache::{Cache, CacheFile, CacheKey};
     use crate::scan::Concurrency;
 
     const RESPONSE: &str = r#"{"model": "jev-1.14.0", "answers": {"q1": {"type": "noul", "noul": 0.25}}, "usage": {"input_tokens": 10, "output_tokens": 1}}"#;

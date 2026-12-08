@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use jevrev::output::review_json;
 use jevrev::rules::RuleFile;
 use jevrev::session::{
-    GitSource, JudgeError, Judgment, LocalSelection, Resolved, SavedSource, SessionId, Sessions,
-    Stage, Verdict, Verification,
+    AgentModel, GitSource, JudgeError, Judgment, LocalSelection, Resolved, SavedSource, SessionId,
+    Sessions, Stage, Verdict,
 };
 use jevrev_git::{GitObjectId, GitRev};
 
@@ -121,13 +121,13 @@ fn a_session_keeps_each_step_as_it_is_taken() {
             pack: Some(b"pack".to_vec())
         })
     );
-    assert_eq!(session.stage().unwrap(), Stage::Jev);
+    assert_eq!(session.stage().unwrap(), Stage::Decision);
 
     let findings: Vec<_> = review.findings.iter().map(|f| f.finding.clone()).collect();
     session.save_findings(&findings, "summary").unwrap();
     assert_eq!(
         session.stage().unwrap(),
-        Stage::Judging {
+        Stage::Agent {
             confirmed: 0,
             rejected: 0,
             pending: 4
@@ -217,13 +217,13 @@ fn a_resumed_session_records_the_model_it_is_judged_by() {
     let directory = tempfile::tempdir().unwrap();
     let sessions = Sessions::new(directory.path().to_path_buf());
     let session = sessions.create(&header(&pending())).unwrap();
-    let verification = Verification {
+    let agent_model = AgentModel {
         model: "anthropic/claude-opus-5-5".to_string(),
     };
-    session.set_verification(Some(&verification)).unwrap();
-    assert_eq!(session.header().unwrap().verification, Some(verification));
-    session.set_verification(None).unwrap();
-    assert_eq!(session.header().unwrap().verification, None);
+    session.set_agent_model(Some(&agent_model)).unwrap();
+    assert_eq!(session.header().unwrap().agent_model, Some(agent_model));
+    session.set_agent_model(None).unwrap();
+    assert_eq!(session.header().unwrap().agent_model, None);
 }
 
 #[test]

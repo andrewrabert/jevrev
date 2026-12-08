@@ -1,4 +1,4 @@
-//! Verification: a model confirms or rejects each finding of a saved review, reading the
+//! The agent: a model confirms or rejects each finding of a saved review, reading the
 //! scanned source through tools.
 
 mod credentials;
@@ -46,7 +46,7 @@ use crate::retry::{RetryPolicy, Verdict};
 use crate::session::{Review, Session};
 use tools::{ConfirmFinding, GlobSource, GrepSource, Judging, ReadSource, RejectFinding, Tree};
 
-/// Most model turns a verification may take for each finding it judges.
+/// Most model turns the agent may take for each finding it judges.
 const TURNS_PER_FINDING: usize = 10;
 /// Most tokens each model reply may take.
 const MAX_TOKENS: u64 = 8192;
@@ -96,7 +96,7 @@ impl std::fmt::Display for ModelReference {
 
 /// The model that judges a review's findings.
 #[derive(Clone)]
-pub struct Verifier {
+pub struct Agent {
     /// The model, as an effect handler.
     handler: ErasedHandler,
     /// The options sent with each request. A catalog model gets the catalog's defaults, and
@@ -106,7 +106,7 @@ pub struct Verifier {
 }
 
 /// The HTTP client every provider is reached through. It does not retry failed requests.
-/// `Verifier::verify` retries failed model calls itself.
+/// `Agent::verify` retries failed model calls itself.
 fn http_client() -> Result<DynHttpClient, Error> {
     let http = reqwest::Client::builder()
         .user_agent(crate::USER_AGENT)
@@ -223,13 +223,10 @@ impl SignIn for ChatgptSignIn {
     }
 }
 
-impl Verifier {
+impl Agent {
     /// When rig knows the vendor but its catalog doesn't list the model, the model is added to
     /// the catalog, so a local server's models connect.
-    pub fn connect(
-        reference: &ModelReference,
-        credentials: &Credentials,
-    ) -> Result<Verifier, Error> {
+    pub fn connect(reference: &ModelReference, credentials: &Credentials) -> Result<Agent, Error> {
         let mut connector = Connector::default();
         let http = http_client()?;
         connector.wrap_http(move |_| http.clone());
@@ -247,27 +244,27 @@ impl Verifier {
         let (spec, handler) = connector
             .connect(&text)
             .map_err(|e| connect_error(reference, e))?;
-        Ok(Verifier {
+        Ok(Agent {
             handler,
             options: spec.default_options(None),
             retry: RetryPolicy::default(),
         })
     }
 
-    pub fn from_model(model: impl Into<DynModel<Completion>>) -> Verifier {
-        Verifier {
+    pub fn from_model(model: impl Into<DynModel<Completion>>) -> Agent {
+        Agent {
             handler: ErasedHandler::new(ModelAdapter::new("verify", model.into())),
             options: GenerationOptions::default(),
             retry: RetryPolicy::default(),
         }
     }
 
-    /// This verifier, retrying failed model calls under `retry`.
-    pub fn with_retry(self, retry: RetryPolicy) -> Verifier {
-        Verifier { retry, ..self }
+    /// This agent, retrying failed model calls under `retry`.
+    pub fn with_retry(self, retry: RetryPolicy) -> Agent {
+        Agent { retry, ..self }
     }
 
-    /// Drives rig's run of the verifying model, saving it to `session` after each model turn
+    /// Drives rig's run of the agent model, saving it to `session` after each model turn
     /// and each batch of tool calls, so a failed verification carries on where it stopped. A
     /// failed model call is sent again, unchanged, as long as `self.retry` says. Each verdict
     /// is saved as the model gives it.
@@ -288,7 +285,7 @@ impl Verifier {
         let definitions = tools.tool_definitions();
         let names: BTreeSet<String> = definitions.iter().map(|d| d.name.to_string()).collect();
 
-        let mut run = match session.verify_run() {
+        let mut run = match session.agent_run() {
             Ok(Some(run)) if !run.is_done() => run,
             saved => {
                 if let Err(e) = saved {
@@ -365,7 +362,7 @@ impl Verifier {
                             .map_err(|e| anyhow!("verify: {e}"))?;
                         }
                     }
-                    session.save_verify_run(&run)?;
+                    session.save_agent_run(&run)?;
                 }
                 AgentRunStep::CallTools { calls } => {
                     for call in calls {
@@ -383,7 +380,7 @@ impl Verifier {
                         };
                         run.answer(answer).map_err(|e| anyhow!("verify: {e}"))?;
                     }
-                    session.save_verify_run(&run)?;
+                    session.save_agent_run(&run)?;
                 }
                 AgentRunStep::Done(_) => break,
             }
@@ -520,8 +517,7 @@ mod tests {
     #[test]
     fn a_local_server_s_model_connects_without_a_key_or_a_listing() {
         let (_directory, credentials) = credentials();
-        if let Err(error) = Verifier::connect(&reference("llamacpp/any-local-model"), &credentials)
-        {
+        if let Err(error) = Agent::connect(&reference("llamacpp/any-local-model"), &credentials) {
             panic!("{error:#}");
         }
     }
@@ -529,7 +525,7 @@ mod tests {
     #[test]
     fn an_unknown_vendor_does_not_connect() {
         let (_directory, credentials) = credentials();
-        let error = Verifier::connect(&reference("nope/model"), &credentials)
+        let error = Agent::connect(&reference("nope/model"), &credentials)
             .err()
             .unwrap();
         assert!(error.to_string().contains("nope/model"), "{error}");
@@ -541,7 +537,7 @@ mod tests {
             return;
         }
         let (directory, credentials) = credentials();
-        let error = Verifier::connect(&reference("chatgpt/gpt-6.2-sol"), &credentials)
+        let error = Agent::connect(&reference("chatgpt/gpt-6.2-sol"), &credentials)
             .err()
             .unwrap();
         assert!(error.to_string().contains("auth login"), "{error}");

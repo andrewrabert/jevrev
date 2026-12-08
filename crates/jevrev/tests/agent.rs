@@ -1,12 +1,12 @@
-//! The verifying model's loop, against a scripted model: no request leaves the process.
+//! The agent model's loop, against a scripted model: no request leaves the process.
 
 mod common;
 
 use std::path::Path;
 
+use jevrev::agent::Agent;
 use jevrev::disk::{Disk, IgnoreFiles};
 use jevrev::session::{Review, Session, Sessions, Verdict};
-use jevrev::verify::Verifier;
 use rig_core::test_utils::{MockCompletionModel, MockTurn};
 use serde_json::json;
 
@@ -64,7 +64,7 @@ async fn the_model_judges_every_pending_finding_and_is_told_of_any_it_left() {
         ),
         MockTurn::text("Every finding has a verdict."),
     ]);
-    let verified = Verifier::from_model(model.clone())
+    let verified = Agent::from_model(model.clone())
         .verify(&review, &source(directory.path()))
         .await
         .unwrap();
@@ -127,7 +127,7 @@ async fn a_rate_limited_call_is_sent_again_unchanged() {
         ),
         MockTurn::text("Done."),
     ]);
-    let verified = Verifier::from_model(model.clone())
+    let verified = Agent::from_model(model.clone())
         .verify(&review, &source(directory.path()))
         .await
         .unwrap();
@@ -139,7 +139,7 @@ async fn a_rate_limited_call_is_sent_again_unchanged() {
 }
 
 #[tokio::test]
-async fn a_failed_verification_carries_on_where_it_stopped() {
+async fn a_failed_agent_run_carries_on_where_it_stopped() {
     let directory = tempfile::tempdir().unwrap();
     let review = pending_review(directory.path());
     let failing = MockCompletionModel::from_turns([
@@ -150,7 +150,7 @@ async fn a_failed_verification_carries_on_where_it_stopped() {
         ),
         MockTurn::provider_response_error(http::StatusCode::UNAUTHORIZED, "bad key", "req_1"),
     ]);
-    Verifier::from_model(failing)
+    Agent::from_model(failing)
         .verify(&review, &source(directory.path()))
         .await
         .unwrap_err();
@@ -166,7 +166,7 @@ async fn a_failed_verification_carries_on_where_it_stopped() {
         ),
         MockTurn::text("Done."),
     ]);
-    let verified = Verifier::from_model(model.clone())
+    let verified = Agent::from_model(model.clone())
         .verify(&review, &source(directory.path()))
         .await
         .unwrap();
@@ -188,7 +188,7 @@ async fn a_review_with_nothing_pending_asks_the_model_nothing() {
         review.judge(index, &judgment).unwrap();
     }
     let model = MockCompletionModel::from_turns([]);
-    let verified = Verifier::from_model(model.clone())
+    let verified = Agent::from_model(model.clone())
         .verify(&review, &source(directory.path()))
         .await
         .unwrap();

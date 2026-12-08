@@ -1,11 +1,12 @@
+pub mod agent;
 pub mod cli;
+pub mod decision;
 pub mod diff;
 pub mod disk;
 pub mod files;
 pub mod git_files;
 pub mod github_fetch;
 pub mod gitignore;
-pub mod jev;
 pub mod languages;
 pub mod lines;
 pub mod non_empty;
@@ -17,7 +18,6 @@ pub mod session;
 pub mod source_path;
 pub mod state;
 pub mod templates;
-pub mod verify;
 
 pub use anyhow::Error;
 

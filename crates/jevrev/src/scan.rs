@@ -45,11 +45,11 @@ use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
 use crate::Error;
+use crate::decision::api::{Client, NoulAnswers, Probability};
+use crate::decision::ask;
 use crate::diff::{Diff, FileDiff, Line};
 use crate::files::{ReadTextError, Source};
 use crate::gitignore::{Check, Pattern, Spec};
-use crate::jev::api::{Client, NoulAnswers, Probability};
-use crate::jev::ask;
 use crate::languages::{self, Syntax, TestMarker};
 use crate::lines::LineRange;
 use crate::non_empty::NonEmpty;

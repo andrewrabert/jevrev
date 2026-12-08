@@ -6,8 +6,8 @@ use std::num::NonZeroU64;
 
 use jevrev::scan;
 use jevrev::session::{
-    Finding, GitSource, Header, Judgment, Request, Resolved, Review, Session, Sessions, Source,
-    Verification,
+    AgentModel, Finding, GitSource, Header, Judgment, Request, Resolved, Review, Session, Sessions,
+    Source,
 };
 
 /// A finding as a fixture holds it: without its number.
@@ -72,8 +72,8 @@ pub fn header(review: &Review) -> Header {
         rules: vec![PathBuf::from("/srv/rules")],
         include: review.include.clone(),
         exclude: review.exclude.clone(),
-        jev_model: "jev-latest".to_string(),
-        verification: Some(Verification {
+        decision_model: "jev-latest".to_string(),
+        agent_model: Some(AgentModel {
             model: "llamacpp/some-model".to_string(),
         }),
     }

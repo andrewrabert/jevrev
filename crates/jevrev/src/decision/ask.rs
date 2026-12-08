@@ -1,5 +1,5 @@
 use crate::Error;
-use crate::jev::api::{Question, Questions};
+use crate::decision::api::{Question, Questions};
 use crate::rules::{Rule, RuleSet};
 
 pub const TASK: &str =
