@@ -4,8 +4,22 @@ use crate::gitignore::Pattern;
 use anyhow::anyhow;
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Deserialize,
+    schemars::JsonSchema,
+    strum::AsRefStr,
+    strum::VariantArray,
+)]
 #[serde(rename_all = "lowercase")]
+#[strum(serialize_all = "lowercase")]
 pub enum Language {
     Rust,
     Python,
@@ -22,12 +36,15 @@ pub struct When {
     pub exists: Vec<Pattern>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Rule {
+    /// String: the defect the rule flags.
     pub flags: String,
+    /// List of strings: examples of code that keeps the rule. Absent: no examples.
     #[serde(default)]
     pub good: Vec<String>,
+    /// List of strings: examples of code that breaks the rule. Absent: no examples.
     #[serde(default)]
     pub bad: Vec<String>,
 }
@@ -45,13 +62,16 @@ pub struct RuleSet {
     pub rules: Vec<Rule>,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct RawWhen {
+    /// List of language names, one of which the file must be in. Absent or empty: any file.
     #[serde(default)]
     language: Vec<Language>,
+    /// List of gitignore patterns the file's path must match. Absent or empty: any path.
     #[serde(default)]
     matches: Vec<String>,
+    /// List of gitignore patterns, each of which some path of the source must match. Absent or empty: no requirement.
     #[serde(default)]
     exists: Vec<String>,
 }
@@ -69,17 +89,42 @@ impl TryFrom<RawWhen> for When {
     }
 }
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct RawRuleSet {
+    /// String: what the rule set is for. It has no effect on a scan.
     #[serde(rename = "description")]
     _description: Option<String>,
+    /// List of selectors: the files the rule set reviews. Absent or empty: it reviews no file.
+    #[schemars(with = "Option<Vec<RawWhen>>")]
     when: Option<Vec<When>>,
+    /// Number from 0 to 1: the least probability at which a broken rule is a finding.
+    #[schemars(with = "f64", range(min = 0.0, max = 1.0))]
     error_threshold: Probability,
+    /// List of rules.
     rules: Vec<Rule>,
 }
 
+impl When {
+    /// The keys a selector is read with.
+    pub fn schema() -> schemars::Schema {
+        schemars::schema_for!(RawWhen)
+    }
+}
+
+impl Rule {
+    /// The keys a rule is read with.
+    pub fn schema() -> schemars::Schema {
+        schemars::schema_for!(Rule)
+    }
+}
+
 impl RuleSet {
+    /// The keys a rule set file is read with.
+    pub fn schema() -> schemars::Schema {
+        schemars::schema_for!(RawRuleSet)
+    }
+
     pub fn parse(text: &str) -> Result<RuleSet, Error> {
         let raw: RawRuleSet = serde_saphyr::from_str(text)?;
         Ok(RuleSet {

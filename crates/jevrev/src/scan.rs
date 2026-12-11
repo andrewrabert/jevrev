@@ -498,6 +498,7 @@ impl<'s, S: Source> Selection<'s, S> {
         let rule_sets = rule_sets.iter().cloned().collect();
         let mut selection = BTreeMap::new();
         let mut not_text = Vec::new();
+        let detector = languages::Detector::default();
         for path in candidates {
             let path = path?;
             if !included.admits(&path) || excluded.check(&path) == Check::Included {
@@ -512,7 +513,7 @@ impl<'s, S: Source> Selection<'s, S> {
                 Err(ReadTextError::Read(e)) => return Err(e.context(path.to_string()).into()),
             };
             let file = File {
-                languages: languages::detect(&path, &text),
+                languages: detector.detect(&path, &text),
                 path,
             };
             let selecting = sets

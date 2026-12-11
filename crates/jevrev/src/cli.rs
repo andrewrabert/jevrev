@@ -6,17 +6,18 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use clap::Parser;
 use clap::builder::{OsStringValueParser, TypedValueParser};
+use clap::{Parser, ValueEnum};
 use jevrev_github::api;
 use jevrev_github::credentials::Token;
 use jevrev_github::pull_request::GithubPullRequest;
 use jevrev_github::repo::{GithubHost, GithubRepo, GithubRepoName};
+use strum::VariantArray;
 
 use crate::agent::{self, Agent};
 use crate::decision::{
     self,
-    api::{ApiKey, BaseUrl, Model, Timeout},
+    api::{ApiKey, BaseUrl, Model, Probability, Timeout},
     cache::{Cache, CacheFile},
 };
 use crate::disk::{Disk, IgnoreFiles};
@@ -24,14 +25,19 @@ use crate::files::{self, ReadTextError};
 use crate::git_files::{self, GitFiles};
 use crate::github_fetch as fetch;
 use crate::gitignore::Spec;
-use crate::scan::{self, Concurrency, Coverage, ScanError, ScanScope};
+use crate::languages::{self, TestMarker};
+use crate::lines::LineRange;
+use crate::rules::{Language, Rule, RuleSet, When};
+use crate::scan::{self, Concurrency, Coverage, FindingFile, RuleId, ScanError, ScanScope};
 use crate::session::{
-    AgentModel, GitRequest, GitSource, GithubRequest, GithubSelection, Header, LocalSelection,
-    Request, Resolved, Review, SavedSource, Session, SessionId, Sessions, Source, Verdict,
+    AgentModel, Finding, GitRequest, GitSource, GithubRequest, GithubSelection, Header, Judgment,
+    LocalSelection, Request, Resolved, Review, SavedSource, Session, SessionId, Sessions, Source,
+    Stage, Verdict,
 };
 use crate::source_path::SourcePath;
+use crate::state::StateKind;
 use crate::templates::Templates;
-use crate::{Error, output};
+use crate::{APP_NAME, Error, output};
 use jevrev_git::{
     DiffBase, DiffRange, GitDiff, GitDiffSpec, GitDiffToDisk, GitObjectId, GitRepo, GitRev,
     GitRevision, Pack, PackedCommits, RepoPath, ResolvedDiff, WorkingTreePack,
@@ -53,42 +59,810 @@ const GITHUB_HOST: &str = "GITHUB_HOST";
 const GITHUB_TOKEN: &str = "GITHUB_TOKEN";
 const AGENT_MODEL: &str = "JEVREV_AGENT_MODEL";
 
+const SCAN: &str = "scan";
+const SCAN_GIT: &str = "scan-git";
+const SCAN_GITHUB: &str = "scan-github";
+const RESUME: &str = "resume";
+const SESSIONS: &str = "sessions";
+const SHOW: &str = "show";
+const AUTH: &str = "auth";
+const DOCS: &str = "docs";
+
+/// A command's name, which reads as the command that prints its contract, such as
+/// `jevrev scan-git --help`.
+struct Help(&'static str);
+
+impl std::fmt::Display for Help {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} {} --help", crate::APP_NAME, self.0)
+    }
+}
+
 fn after_help() -> String {
+    let name = crate::APP_NAME;
+    let commands = [
+        SCAN,
+        SCAN_GIT,
+        SCAN_GITHUB,
+        RESUME,
+        SESSIONS,
+        SHOW,
+        AUTH,
+        DOCS,
+    ]
+    .map(|command| format!("  {}\n", Help(command)))
+    .concat();
+    let topics = Topic::listing();
+    let (environment, sessions) = (Topic::Environment, Topic::Sessions);
     format!(
         "\
+EACH COMMAND IN FULL:
+  `{name} COMMAND --help` is that command's whole contract: its options with their
+  environment variables and fallbacks, what it reads, what it writes to stdout and
+  stderr, and its exit statuses.
+{commands}
+REFERENCE:
+  `{name} {DOCS}` lists the reference topics, and `{name} {DOCS} TOPIC` prints one. They
+  hold the concepts no single command owns:
+{topics}
 SESSIONS:
-  Every scan starts a session, and prints its id on stderr, before it does anything else.
-  The session, a file in jevrev's data directory such as ~/.local/share/jevrev/sessions,
-  keeps the rule sets, the scanned commits, each jev answer and each verdict as it arrives,
-  so a scan that fails or is stopped goes on where it stopped with
-    jevrev resume --session ID
-  jevrev sessions lists the sessions, and jevrev show --session ID prints one's findings.
-
-Run `jevrev COMMAND --help` for each command's options.
+  Every scan starts a session and prints its id on stderr, so a scan that fails or is
+  stopped goes on where it stopped with `{name} {RESUME} --session ID`. See
+  `{sessions}`.
 
 ENVIRONMENT:
   Every [env: NAME] a flag shows is read when the flag is not given. --env-file or
-  {ENV_FILE} names a dotenv file of those variables; a variable the environment sets
-  wins over the file. A missing, unreadable or malformed file is an error.
+  {ENV_FILE} names a dotenv file of those variables. See `{environment}`.
 
 EXIT STATUS:
-  0  No confirmed findings, or --exit-zero
-  1  Confirmed findings
-  2  Any error"
+  {EXIT_CLEAN}  No confirmed findings, or --exit-zero; or the command does not scan
+  {EXIT_FINDINGS}  Confirmed findings
+  {EXIT_ERROR}  Any error, a usage error included"
     )
+}
+
+/// The contract every command that runs a session shares, after `reads`, what the command
+/// alone reads.
+fn run_contract(reads: &str) -> String {
+    let name = crate::APP_NAME;
+    let (rule_sets, selection, states, findings, sessions, environment, agent) = (
+        Topic::RuleSets,
+        Topic::Selection,
+        Topic::States,
+        Topic::Findings,
+        Topic::Sessions,
+        Topic::Environment,
+        Topic::Agent,
+    );
+    format!(
+        "\
+READS:
+{reads}
+  The rule sets; see `{rule_sets}`. Which files they review is in `{selection}`,
+  and what of each file is asked about in `{states}`.
+  The environment and the env file, for every flag not given; see `{environment}`.
+  The TypeSafe API, with --api-key, and the agent model's vendor; see `{agent}`.
+  Never stdin.
+
+WRITES:
+  The session, and nothing in the code it reads; see `{sessions}`.
+  The --cache file, when given.
+
+STDOUT:
+  The review in --format: the confirmed findings, or with --skip-agent every finding
+  without a rejection. The formats are in `{findings}`.
+
+STDERR:
+  `session ID`, first. The log, at --log-level and above. On failure, a line
+  `error: ...` that names the session and the command that resumes it.
+
+EXIT STATUS:
+  {EXIT_CLEAN}  No finding is printed, or --exit-zero
+  {EXIT_FINDINGS}  A finding is printed
+  {EXIT_ERROR}  Any error, a usage error included; `{name} {RESUME} --session ID` goes on where a
+     started session stopped"
+    )
+}
+
+/// The contract of a command that starts a session: a scan.
+fn scan_contract(reads: &str) -> String {
+    format!(
+        "{}
+
+WITH --show-selection:
+  Stdout is instead one line per file the scan would review, as the file, two spaces,
+  and the file names of the rule sets that select it; then the files left out as not
+  UTF-8 text. No session is started, no key is read, and the exit status is {EXIT_CLEAN}.",
+        run_contract(reads)
+    )
+}
+
+fn scan_help() -> String {
+    scan_contract(
+        "  PATH: a file, or a directory's regular files; symlinks are not followed.
+  The ignore files, unless --no-ignore.",
+    )
+}
+
+fn scan_git_help() -> String {
+    scan_contract(
+        "  The git repository's objects, read in memory; nothing is checked out and git is
+  not run. With --diff REV, also the files on disk as git sees them: every tracked file,
+  and the untracked files that .gitignore files, .git/info/exclude and core.excludesFile
+  leave in. Every other selection reads committed files only.
+  --checkout OUT is also written: the whole scanned tree, whatever --include, --exclude
+  and the rule sets select.",
+    )
+}
+
+fn scan_github_help() -> String {
+    scan_contract(&format!(
+        "  The GitHub API of --github-host, with --github-token: the commits the selection
+  names, fetched at depth 1 and held in memory; no clone is made and git is not run.
+  --pr N scans from the merge base of the pull request's target and head to its head.
+  --checkout OUT is also written: the whole scanned tree, whatever --include, --exclude
+  and the rule sets select.
+  {GITHUB_TOKEN} and {GITHUB_HOST}, for their flags."
+    ))
+}
+
+fn resume_help() -> String {
+    let scans = [SCAN, SCAN_GIT, SCAN_GITHUB]
+        .map(|command| format!("`{}`", Help(command)))
+        .join(", ");
+    run_contract(&format!(
+        "  The session ID names: its rule sets, source, decision model and --include and
+  --exclude patterns, as the scan that started it gave them; see {scans}.
+  The files on disk again, as they are now, for a session of files on disk.
+  GitHub, with --github-token, only while a {SCAN_GITHUB} session has not fetched its commits."
+    ))
+}
+
+fn sessions_help() -> String {
+    let name = crate::APP_NAME;
+    let sessions = Topic::Sessions;
+    format!(
+        "\
+READS:
+  Every session; see `{sessions}` for where they are kept and what a stage is.
+
+STDOUT:
+  One line per session, oldest first, fields separated by two spaces:
+    ID  START  STAGE  COMMAND  (AGENT MODEL)
+  A session that cannot be read is its id and the error. ID is what
+  `{name} {RESUME} --session ID` and `{name} {SHOW} --session ID` take.
+
+STDERR:
+  The log, and `error: ...` on failure.
+
+EXIT STATUS:
+  {EXIT_CLEAN}  Listed, even when there is no session
+  {EXIT_ERROR}  Any error"
+    )
+}
+
+fn show_help() -> String {
+    let name = crate::APP_NAME;
+    let (sessions, findings) = (Topic::Sessions, Topic::Findings);
+    format!(
+        "\
+READS:
+  The session ID names, even while it runs; `{name} {SESSIONS}` lists the ids. See
+  `{sessions}`. Neither the decision model nor the agent is asked.
+
+STDOUT:
+  The session's review in --format, as its scan prints it; see `{findings}`. While
+  findings wait for a verdict, the verdicts given so far; for a session last run with
+  --skip-agent, also the findings without a verdict.
+
+STDERR:
+  The log, and `error: ...` on failure. A session whose scan has not finished is an
+  error that names `{name} {RESUME} --session ID`.
+
+EXIT STATUS:
+  {EXIT_CLEAN}  Printed, with or without confirmed findings
+  {EXIT_ERROR}  Any error"
+    )
+}
+
+fn auth_help() -> String {
+    let agent = Topic::Agent;
+    format!(
+        "\
+The sign-in is used only by agent models of the chatgpt vendor; see `{agent}`.
+
+READS AND WRITES:
+  The sign-in file, readable by its owner alone; list prints its path. login and
+  logout reach ChatGPT; login may open a browser.
+
+STDOUT:
+  login   `Signed in to ChatGPT.`
+  logout  `Signed out of ChatGPT.` or `Not signed in to ChatGPT.`
+  list    `Signed in to ChatGPT: FILE` or `Not signed in to ChatGPT.`, then a line for
+          each access token variable that is set and used instead of the sign-in
+
+STDERR:
+  login's URL and device code. The log, and `error: ...` on failure.
+
+EXIT STATUS:
+  {EXIT_CLEAN}  Done, signed in or not
+  {EXIT_ERROR}  Any error"
+    )
+}
+
+fn docs_help() -> String {
+    let name = crate::APP_NAME;
+    let topics = Topic::listing();
+    format!(
+        "\
+TOPICS:
+{topics}
+READS:
+  Nothing but the user's data and configuration directories, to print their paths.
+
+STDOUT:
+  Without TOPIC, the topics above. With TOPIC, the topic's text. Each topic names the
+  exact `{name} {DOCS} TOPIC` or `{name} COMMAND --help` that explains what it uses.
+
+EXIT STATUS:
+  {EXIT_CLEAN}  Printed
+  {EXIT_ERROR}  Any error, an unknown TOPIC included"
+    )
+}
+
+// The reference topics of `jevrev docs`: the concepts no single command's --help owns.
+//
+// Every name, default, path and example a topic prints is read from the code that
+// implements it, and every pointer to another topic or command is a [`Topic`] or a
+// [`Help`], so a topic cannot name what does not exist.
+
+/// A reference topic; its doc comment is its line in the listing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum Topic {
+    /// The rule set file format: where rule sets are read from, their keys, and rule ids
+    RuleSets,
+    /// Which files a scan reviews: selectors, languages, ignore files, --include and --exclude
+    Selection,
+    /// What of each reviewed file jev is asked about: file, hunk, hunks and language states
+    States,
+    /// What a finding is, how it gets a verdict, and the text, json and md output
+    Findings,
+    /// What a session keeps, where, its stages, and how a scan is resumed
+    Sessions,
+    /// Every environment variable, the env file, and which of flag, variable and file wins
+    Environment,
+    /// The agent that gives each finding a verdict: agent models, their keys, and ChatGPT sign-in
+    Agent,
+}
+
+/// A topic reads as the command that prints it, such as `jevrev docs rule-sets`.
+impl std::fmt::Display for Topic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let value = self
+            .to_possible_value()
+            .expect("no topic is skipped as a value");
+        write!(f, "{APP_NAME} {} {}", DOCS, value.get_name())
+    }
+}
+
+impl Topic {
+    /// Every topic, one per line: the command that prints it, and what it holds.
+    fn listing() -> String {
+        let mut out = String::new();
+        for topic in Topic::value_variants() {
+            let value = topic
+                .to_possible_value()
+                .expect("no topic is skipped as a value");
+            let about = value
+                .get_help()
+                .map(ToString::to_string)
+                .unwrap_or_default();
+            out.push_str(&format!("  {:<26}  {about}\n", topic.to_string()));
+        }
+        out
+    }
+
+    /// The topic's text.
+    fn text(self) -> Result<String, Error> {
+        match self {
+            Topic::RuleSets => Ok(rule_sets()),
+            Topic::Selection => Ok(selection()),
+            Topic::States => Ok(states()),
+            Topic::Findings => findings(),
+            Topic::Sessions => sessions(),
+            Topic::Environment => Ok(environment()),
+            Topic::Agent => agent(),
+        }
+    }
+}
+
+/// The keys of the mapping `schema` describes, one per line: its name, whether it is required,
+/// and its description.
+fn keys(schema: &schemars::Schema) -> String {
+    let object = schema.as_value();
+    let required: Vec<&str> = object["required"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    let mut out = String::new();
+    for (key, property) in object["properties"].as_object().into_iter().flatten() {
+        let need = if required.contains(&key.as_str()) {
+            "required"
+        } else {
+            "optional"
+        };
+        let description = property["description"].as_str().unwrap_or_default();
+        out.push_str(&format!("  {key:<16} {need}  {description}\n"));
+    }
+    out
+}
+
+fn language_names() -> String {
+    let names: Vec<&str> = Language::VARIANTS.iter().map(AsRef::as_ref).collect();
+    names.join(", ")
+}
+
+fn rule_sets() -> String {
+    let rule_set_keys = keys(&RuleSet::schema());
+    let selector_keys = keys(&When::schema());
+    let rule_keys = keys(&Rule::schema());
+    let languages = language_names();
+    let (selection, states, findings, environment) = (
+        Topic::Selection,
+        Topic::States,
+        Topic::Findings,
+        Topic::Environment,
+    );
+    let scan = Help(SCAN);
+    format!(
+        "\
+RULE SETS
+
+A rule set is a YAML file of rules, each describing a defect. A scan asks the decision
+model whether each state of each file a rule set reviews breaks each of its rules.
+
+LOCATION
+  A scan reads its rule sets from the directories --rules or {RULES} names; see
+  `{scan}` and `{environment}`. Every file whose name ends in .yaml, in such a
+  directory or any directory below it, is a rule set. A file ending in .yml is not. A
+  directory that does not exist fails the scan, as does a rule set that cannot be read
+  or parsed, or that has a key not listed here.
+
+A RULE SET'S KEYS
+{rule_set_keys}
+A SELECTOR'S KEYS, each entry of `when`
+{selector_keys}  The languages are: {languages}.
+  A selector matches a file when all the keys it gives match; a rule set reviews a file
+  when any of its selectors matches. See `{selection}`.
+
+A RULE'S KEYS, each entry of `rules`
+{rule_keys}
+RULE IDS
+  A rule's id is its rule set's file name, #, and the rule's position in `rules` from 1,
+  such as text.yaml#1. The id names the file, not its directory.
+
+EXAMPLE
+  description: Python error handling
+  when:
+    - language: [python]
+      matches: ['/src/', '!/src/generated/']
+  error_threshold: 0.8
+  rules:
+    - flags: An except clause that catches an exception and discards it
+      bad:
+        - 'except Exception: pass'
+      good:
+        - 'except KeyError as e: raise ConfigError(name) from e'
+
+SEE ALSO
+  `{selection}`  which files a rule set reviews
+  `{states}`  what of a file a rule set is asked about
+  `{findings}`  how error_threshold makes an answer a finding
+"
+    )
+}
+
+fn selection() -> String {
+    let mut detection = String::new();
+    for language in Language::VARIANTS {
+        let marks = languages::detection(*language);
+        let mut by = Vec::new();
+        if !marks.file_names.is_empty() {
+            by.push(format!("a file named {}", marks.file_names.join(" or ")));
+        }
+        if !marks.extensions.is_empty() {
+            let suffixes: Vec<String> = marks.extensions.iter().map(|e| format!(".{e}")).collect();
+            by.push(format!("a name ending in {}", suffixes.join(" or ")));
+        }
+        if !marks.first_lines.is_empty() {
+            by.push(format!(
+                "a first line matching the regex {}",
+                marks.first_lines.join(" or ")
+            ));
+        }
+        detection.push_str(&format!("  {:<10} {}\n", language.as_ref(), by.join("; ")));
+    }
+    let (rule_sets, states) = (Topic::RuleSets, Topic::States);
+    let (scan, scan_git, scan_github) = (Help(SCAN), Help(SCAN_GIT), Help(SCAN_GITHUB));
+    format!(
+        "\
+SELECTION
+
+A scan reviews a file when both hold:
+  1. The file is in scope: no ignore file, --include or --exclude leaves it out.
+  2. At least one rule set's `when` has a selector that matches it; see `{rule_sets}`.
+Nothing else decides it. A reviewed file that is not UTF-8 text is left out, and the
+scan's summary names it.
+
+SCAN TARGETS
+  Without a diff, every file of the source. With a diff, every file the diff adds or
+  modifies, and every untracked file; a file the diff deletes or marks binary is not
+  reviewed. Each command's source is in `{scan}`, `{scan_git}` and
+  `{scan_github}`.
+
+SCOPE
+  --include PATTERN and --exclude PATTERN are gitignore patterns relative to the top of
+  the source. With any --include, only files one of them matches are in scope; --exclude
+  wins over --include. Ignore files apply to files on disk only; see `{scan}` for
+  --ignore and --no-ignore.
+
+SELECTORS
+  A selector matches a file when all of its keys match:
+    language  one of the file's detected languages is listed
+    matches   the patterns, read together as one gitignore file relative to the top of
+              the source, match the file's path; a later ! pattern re-includes
+    exists    each pattern matches at least one path of the source, whatever --include
+              and --exclude say
+  An absent or empty key matches every file. An empty `when` list, or none, matches no
+  file. Selectors only select: they never change which states a file has; see
+  `{states}`.
+
+DETECTED LANGUAGES
+  A file is in every language that marks it, so in none, one or several:
+{detection}
+  A file matches a `language` selector whether or not it is valid in the language.
+
+CHECKING A SELECTION
+  --show-selection on any scan prints each file the scan would review and the rule sets
+  that select it, then exits without asking jev or the agent; it needs no keys.
+"
+    )
+}
+
+/// What a state of `kind` holds.
+fn holds(kind: StateKind) -> &'static str {
+    match kind {
+        StateKind::File => "the whole file; every reviewed file has exactly one",
+        StateKind::Hunk => "one hunk of the file's change: its added, removed and context lines",
+        StateKind::Hunks => "every hunk of the file's change together; one per changed file",
+        StateKind::Language => "one range a language yields, such as a function",
+    }
+}
+
+/// When a file is valid in `language`, and the ranges the language then yields.
+fn ranges(language: Language) -> &'static str {
+    match language {
+        Language::Rust => {
+            "valid without a syntax error; each top-level item, each item of an inline module, and each method of an impl or trait in place of the impl or trait"
+        }
+        Language::Python => {
+            "valid without a syntax error; each top-level statement, and for a class with methods its head up to the first method, then each method"
+        }
+        Language::Sh => {
+            "valid without a syntax error; each function, and each run of top-level commands between functions"
+        }
+        Language::Just | Language::Markdown => "always valid; the whole file as one range",
+    }
+}
+
+fn states() -> String {
+    let mut kinds = String::new();
+    for kind in StateKind::VARIANTS {
+        kinds.push_str(&format!("  {:<10} {}\n", kind.as_ref(), holds(*kind)));
+    }
+    let mut language_ranges = String::new();
+    let mut markers = String::new();
+    for language in Language::VARIANTS {
+        language_ranges.push_str(&format!(
+            "  {:<10} {}\n",
+            language.as_ref(),
+            ranges(*language)
+        ));
+        if let TestMarker::Line(line) = languages::test_marker(*language) {
+            markers.push_str(&format!("  {:<10} {line}\n", language.as_ref()));
+        }
+    }
+    let context = scan::DIFF_CONTEXT;
+    let (selection, findings, rule_sets) = (Topic::Selection, Topic::Findings, Topic::RuleSets);
+    format!(
+        "\
+STATES
+
+A state is what one question to the decision model is about: some or all of one
+reviewed file. Every rule set that reviews a file is asked about every state of the
+file, once per state for all its rules together. Which files are reviewed is in
+`{selection}`.
+
+KINDS, by the name a finding gives its state
+{kinds}
+  A scan without a diff builds no hunk or hunks state. A diff scan builds one hunk state
+  per hunk, each with up to {context} unchanged lines of context on each side; hunks
+  whose context would overlap are one hunk. An untracked file is a change that adds the
+  whole file.
+
+LANGUAGE STATES
+  A file has language states of each of its detected languages that it is valid in. A
+  file not valid in a language loses only that language's states. Detection is in
+  `{selection}`.
+{language_ranges}
+  The comments directly above an item, statement or function belong to its range. Lines
+  that belong to none, such as imports, form ranges of their own. A range whose lines
+  are all blank is not asked about.
+
+  Without a diff, every range becomes a state. With a diff, only the ranges the change
+  touches: those holding a line the change adds, or a line kept from a range that lost a
+  line. A change that makes an invalid file valid touches every range.
+
+TEST CODE
+  The first line of a file that equals a language's test marker, and every line after
+  it, get no language state:
+{markers}
+LINES
+  A state's lines are those of the file after any change; a finding reports them. See
+  `{findings}`, and `{rule_sets}` for the rules a state is judged against.
+"
+    )
+}
+
+/// A review with one confirmed finding, which the output examples print.
+fn example_review() -> Result<Review, Error> {
+    Ok(Review {
+        source: Source::LocalDir {
+            path: "/home/me/project".to_string(),
+        },
+        include: Vec::new(),
+        exclude: Vec::new(),
+        findings: vec![Finding {
+            finding: scan::Finding {
+                file: FindingFile::try_new("src/config.py")?,
+                line_range: LineRange::rows(11, 13).context("the example's lines")?,
+                rule: RuleId::try_new("python.yaml#1")?,
+                probability: Probability::try_new(0.93)?,
+                flags: "An except clause that catches an exception and discards it".to_string(),
+                violation: "except Exception: pass".to_string(),
+                accepted: "except KeyError as e: raise ConfigError(name) from e".to_string(),
+                state: StateKind::Language,
+            },
+            index: NonZeroU64::MIN,
+            judgment: Some(Judgment {
+                verdict: Verdict::Confirmed,
+                reason: "load() swallows every error from open(), so a missing file reads as an empty configuration.".to_string(),
+            }),
+        }],
+    })
+}
+
+fn findings() -> Result<String, Error> {
+    let review = example_review()?;
+    let reported = review.confirmed();
+    let text = output::findings_listing(reported.iter().copied());
+    let json = output::review_json(&review);
+    let markdown = output::review_markdown(&Templates::new()?, &review, &reported)?;
+    let (confirmed, rejected) = (Verdict::Confirmed, Verdict::Rejected);
+    let kinds: Vec<&str> = StateKind::VARIANTS.iter().map(AsRef::as_ref).collect();
+    let kinds = kinds.join(", ");
+    let (rule_sets, states, agent, sessions) = (
+        Topic::RuleSets,
+        Topic::States,
+        Topic::Agent,
+        Topic::Sessions,
+    );
+    let (scan, show) = (Help(SCAN), Help(SHOW));
+    Ok(format!(
+        "\
+FINDINGS
+
+A finding is one rule a state breaks: the decision model's probability that the state
+breaks the rule is at least the rule set's error_threshold; see `{rule_sets}`.
+A finding names its file, the state's first and last lines, the rule's id, the
+probability rounded to 2 places, and the state's kind, one of {kinds}; see
+`{states}`.
+
+The same defect is reported once: when a file or hunks state and a hunk or language
+state of one file break rules with the same `flags`, only the hunk or language state's
+finding is kept, as it names the lines.
+
+VERDICTS
+  The agent reads the source and gives each finding a verdict, {confirmed} or
+  {rejected}, with one sentence why; see `{agent}`. A scan reports the {confirmed}
+  findings. With --skip-agent no verdict is given, and every finding without a
+  {rejected} verdict is reported. Verdicts are kept in the session as they are given;
+  see `{sessions}`.
+
+OUTPUT, on stdout, chosen by --format of a scan (`{scan}`) or of `{show}`
+
+  text, the default: each reported finding as FILE:LINES RULE PROBABILITY STATE, then
+  the rule's `flags` indented on the next line, sorted by file and line. Unless --quiet, a
+  blank line, the scan's summary and a count of the verdicts follow. In color when
+  stdout is a terminal.
+
+{text}
+  json: the whole review on one line, every finding with its judgment, or null for a
+  finding without a verdict.
+
+{json}
+
+  md: the reported findings as markdown under YAML front matter, grouped by rule, each
+  with the reason of its verdict.
+
+{markdown}
+
+EXIT STATUS
+  {EXIT_CLEAN} when no finding is reported, or with --exit-zero; {EXIT_FINDINGS} when a finding is reported; {EXIT_ERROR} on any
+  error.
+"
+    ))
+}
+
+fn sessions() -> Result<String, Error> {
+    let directory = Sessions::in_data_dir()?.dir().display().to_string();
+    let stages = [
+        Stage::Rules,
+        Stage::Source,
+        Stage::Decision,
+        Stage::Agent {
+            confirmed: 2,
+            rejected: 1,
+            pending: 4,
+        },
+        Stage::Done {
+            confirmed: 3,
+            rejected: 4,
+        },
+    ];
+    let mut stage_lines = String::new();
+    for stage in stages {
+        stage_lines.push_str(&format!("  {stage}\n"));
+    }
+    let (resume, list, show) = (Help(RESUME), Help(SESSIONS), Help(SHOW));
+    let (environment, agent, findings) = (Topic::Environment, Topic::Agent, Topic::Findings);
+    Ok(format!(
+        "\
+SESSIONS
+
+Every scan starts a session and prints `session ID` on stderr before it does anything
+else. A session is one file, ID.redb, in
+  {directory}
+and keeps each step of the scan as it is taken:
+  1. The command and its flags, the decision model, and the agent model. No key is kept.
+  2. The full text of every rule set.
+  3. The source as resolved: the commit ids a revision, a diff or a pull request named,
+     and the commits themselves.
+  4. Each answer of the decision model, as it arrives.
+  5. The findings, once every question is answered.
+  6. Each verdict and its reason, as the agent gives it.
+
+STAGES, as `{APP_NAME} {SESSIONS}` shows them
+{stage_lines}
+RESUMING
+  A scan that fails or is stopped goes on where it stopped with
+    {APP_NAME} {RESUME} --session ID
+  A failed scan's error names this command with its id. A resume uses the session's
+  rule sets, source, decision model and --include and --exclude patterns, and asks only
+  the questions the session has no answer to. It chooses the agent model afresh, as a
+  scan does; see `{agent}`. It needs the keys again; see `{environment}`. A
+  session of files on disk reads them again, as they are then. See `{resume}`.
+
+READING
+  `{list}` lists the sessions; `{show}` prints one's findings, in the formats of
+  `{findings}`. A session can be listed and shown while it runs.
+
+REMOVING
+  {APP_NAME} never deletes a session. To remove one, delete its file.
+"
+    ))
+}
+
+fn environment() -> String {
+    let base_url = BaseUrl::default();
+    let model = Model::default();
+    let model = model.as_str();
+    let timeout = Timeout::default();
+    let concurrency = Concurrency::default();
+    let (scan, scan_github, resume) = (Help(SCAN), Help(SCAN_GITHUB), Help(RESUME));
+    let (agent, rule_sets) = (Topic::Agent, Topic::RuleSets);
+    format!(
+        "\
+ENVIRONMENT
+
+Each variable is read when its flag is not given. A flag wins over the environment, and
+the environment wins over the env file.
+
+  VARIABLE                 FLAG              UNSET AND NO FLAG
+  {RULES:<24} --rules           an error; a list of directories in the system's
+                                             path-list syntax, such as a:b; see
+                                             `{rule_sets}`
+  {API_KEY:<24} --api-key         an error, when the decision model is asked
+  {BASE_URL:<24} --base-url        {base_url}
+  {DECISION_MODEL:<24} --decision-model  {model}
+  {TIMEOUT:<24} --timeout         {timeout} seconds
+  {CONCURRENCY:<24} --concurrency     {concurrency}
+  {CACHE:<24} --cache           no shared cache
+  {AGENT_MODEL:<24} --agent-model     an error, without --skip-agent; see
+                                             `{agent}`
+  {GITHUB_TOKEN:<24} --github-token    an error, when GitHub is asked
+  {GITHUB_HOST:<24} --github-host     github.com
+  {ENV_FILE:<24} --env-file        no env file
+
+  The agent model's vendor reads its own variables, such as ANTHROPIC_API_KEY; see
+  `{agent}`.
+
+ENV FILE
+  --env-file or {ENV_FILE} names a dotenv file of any of the variables above, and of the
+  agent model's vendor. A missing, unreadable or malformed file is an error.
+
+WHICH COMMAND READS WHICH
+  `{scan}`, `{scan_github}` and `{resume}` list the flags each takes; a
+  command reads only the variables of its own flags.
+"
+    )
+}
+
+fn agent() -> Result<String, Error> {
+    let credentials = agent::Credentials::in_config_dir()?;
+    let sign_in = credentials.chatgpt_file().display().to_string();
+    let token_variables = agent::chatgpt_token_variables().join(" or ");
+    let (confirmed, rejected) = (Verdict::Confirmed, Verdict::Rejected);
+    let (findings, environment, sessions) = (Topic::Findings, Topic::Environment, Topic::Sessions);
+    let (auth, scan) = (Help(AUTH), Help(SCAN));
+    Ok(format!(
+        "\
+AGENT
+
+The agent is the model that verifies a review's findings: it reads the scanned source
+as it needs and gives each finding a verdict, {confirmed} or {rejected}, with one
+sentence why. It can change nothing but the verdicts. See `{findings}`.
+
+AGENT MODEL
+  --agent-model or {AGENT_MODEL} names it as VENDOR/MODEL, such as
+  anthropic/claude-opus-5-5, openai/gpt-5, ollama/qwen3:4b, llamacpp/qwen3 or
+  chatgpt/gpt-6.2-sol. Every scan and resume needs one, or --skip-agent; see
+  `{scan}`. A session records the agent model each run used, and a resume never
+  reuses it; see `{sessions}`.
+
+KEYS
+  The vendor's key and base URL are read from the vendor's own variables, such as
+  ANTHROPIC_API_KEY, OPENAI_API_KEY and OPENAI_BASE_URL, or LLAMACPP_API_BASE_URL; a
+  missing key's error names the variables tried. A local server's model needs no key.
+  The env file may hold them; see `{environment}`.
+
+NO AGENT
+  --skip-agent asks no agent: the scan stops once the decision model has answered, and
+  reports every finding without a {rejected} verdict. It conflicts with --agent-model
+  and wins over {AGENT_MODEL}.
+
+CHATGPT
+  The chatgpt vendor reaches the models of a ChatGPT subscription with
+  {token_variables} when set, else with the sign-in of `{APP_NAME} {AUTH} login`, kept in
+    {sign_in}
+  See `{auth}`. This uses ChatGPT's private Codex backend, which may change.
+"
+    ))
 }
 
 #[derive(Debug, clap::Parser)]
 #[command(
     name = crate::APP_NAME,
     version = crate::APP_VERSION,
-    about = "Run jev over a directory, a git repository or a GitHub pull request, have a model confirm or reject each of its findings, and print the confirmed ones. Exits 0 with no confirmed findings, 1 with confirmed findings, and 2 on any error.",
+    about = format!("Review code against rule sets: ask the decision model where a directory, a git repository or a GitHub pull request breaks a rule, have an agent confirm or reject each finding, and print the confirmed ones. Everything needed to use {0} is reachable from here: `{0} COMMAND --help` for each command, and `{0} {DOCS}` for the concepts.", crate::APP_NAME),
     after_help = after_help()
 )]
 struct Cli {
     #[arg(long, value_name = "PATH", global = true, help = format!("Dotenv file of the variables the flags read [env: {ENV_FILE}]"))]
     env_file: Option<PathBuf>,
-    /// Least severe level of the log written to stderr
+    /// Least severe level of the log written to stderr; the log is diagnostics only, never findings
     #[arg(long, value_name = "LEVEL", global = true, default_value = "warn")]
     log_level: LogLevel,
     #[command(subcommand)]
@@ -98,6 +872,7 @@ struct Cli {
 #[derive(Debug, clap::Subcommand)]
 enum Command {
     /// Scan a file or directory on disk, in a git repository or not, and print the confirmed findings
+    #[command(name = SCAN, after_help = scan_help())]
     Scan {
         /// File or directory to scan. A directory's regular files are scanned, and symlinks are not followed. Findings are relative to the directory, or to a file's parent directory. A file given here is scanned even when an ignore file matches it
         #[arg(value_name = "PATH")]
@@ -113,6 +888,8 @@ enum Command {
     },
     /// Scan a git repository at a revision, or a diff, and print the confirmed findings
     #[command(
+        name = SCAN_GIT,
+        after_help = scan_git_help(),
         group(clap::ArgGroup::new("selection").required(true).multiple(false).args(["rev", "diff"]))
     )]
     ScanGit {
@@ -133,6 +910,8 @@ enum Command {
     },
     /// Scan a GitHub repository at a revision, a diff or a pull request, and print the confirmed findings
     #[command(
+        name = SCAN_GITHUB,
+        after_help = scan_github_help(),
         group(clap::ArgGroup::new("selection").multiple(false).args(["rev", "diff", "pr"]))
     )]
     ScanGithub {
@@ -141,7 +920,7 @@ enum Command {
         github: GithubRepoName,
         #[arg(long, value_parser = OsStringValueParser::new().try_map(GithubHost::try_new), help = format!("GitHub host [default: github.com] [env: {GITHUB_HOST}]"))]
         github_host: Option<GithubHost>,
-        #[arg(long, value_parser = OsStringValueParser::new().try_map(Token::try_new), help = format!("GitHub token [env: {GITHUB_TOKEN}]"))]
+        #[arg(long, value_parser = OsStringValueParser::new().try_map(Token::try_new), help = format!("GitHub token; required, here or in the variable [env: {GITHUB_TOKEN}]"))]
         github_token: Option<Token>,
         /// Scan the files at REV [default: the head of the default branch]; conflicts with --diff and --pr
         #[arg(long, value_name = "REV", value_parser = GitRevision::parse)]
@@ -158,7 +937,8 @@ enum Command {
         #[command(flatten)]
         scan: ScanArgs,
     },
-    /// Continue a session where it stopped, with its saved rule sets, source, decision model and patterns, and print the confirmed findings. The judging model is chosen afresh, as for a scan
+    /// Continue a session where it stopped, with its saved rule sets, source, decision model and patterns, and print the confirmed findings. The agent model is chosen afresh, as for a scan
+    #[command(name = RESUME, after_help = resume_help())]
     Resume {
         #[arg(long, value_name = "ID", value_parser = OsStringValueParser::new().try_map(SessionId::try_new), help = "The session's id")]
         session: SessionId,
@@ -168,8 +948,10 @@ enum Command {
         run: RunArgs,
     },
     /// List the sessions, oldest first: each one's id, start, stage and command
+    #[command(name = SESSIONS, after_help = sessions_help())]
     Sessions,
     /// Print a session's findings, as a scan does; a session still being judged shows the verdicts given so far
+    #[command(name = SHOW, after_help = show_help())]
     Show {
         #[arg(long, value_name = "ID", value_parser = OsStringValueParser::new().try_map(SessionId::try_new), help = "The session's id")]
         session: SessionId,
@@ -178,9 +960,17 @@ enum Command {
         format: Format,
     },
     /// Manage the ChatGPT sign-in, kept in jevrev's directory of the user's configuration directory, such as ~/.config/jevrev/auth
+    #[command(name = AUTH, after_help = auth_help())]
     Auth {
         #[command(subcommand)]
         action: AuthAction,
+    },
+    /// List the reference topics, or print one: the concepts no single command's --help owns
+    #[command(name = DOCS, after_help = docs_help())]
+    Docs {
+        /// Topic to print [default: list the topics]
+        #[arg(value_enum, value_name = "TOPIC")]
+        topic: Option<Topic>,
     },
 }
 
@@ -205,10 +995,10 @@ struct ScanArgs {
         long,
         value_name = "DIR",
         action = clap::ArgAction::Append,
-        help = format!("Directory of rule sets jev-scan reviews against; repeat for more directories; replaces {RULES}, a list of directories in the system's path-list syntax [env: {RULES}]")
+        help = format!("Directory of rule sets to review against, read with every directory below it; repeat for more directories; replaces {RULES}, a list of directories in the system's path-list syntax; required, here or in the variable; see `{}` [env: {RULES}]", Topic::RuleSets)
     )]
     rules: Vec<PathBuf>,
-    #[arg(long, help_heading = "Decision", value_parser = OsStringValueParser::new().try_map(Model::try_new), help = format!("Decision model to ask [default: jev-latest] [env: {DECISION_MODEL}]"))]
+    #[arg(long, help_heading = "Decision", value_parser = OsStringValueParser::new().try_map(Model::try_new), help = format!("Decision model to ask [default: {}] [env: {DECISION_MODEL}]", Model::default().as_str()))]
     decision_model: Option<Model>,
     /// Scan only files PATTERN matches, in gitignore syntax relative to the source; repeat for more patterns, any of which may match
     #[arg(short = 'i', long, value_name = "PATTERN", action = clap::ArgAction::Append)]
@@ -226,11 +1016,11 @@ struct ScanArgs {
 /// How a session is run, whether started or resumed.
 #[derive(Debug, clap::Args)]
 struct RunArgs {
-    #[arg(long, help_heading = "Decision", value_parser = OsStringValueParser::new().try_map(ApiKey::try_new), help = format!("TypeSafe API key [env: {API_KEY}]"))]
+    #[arg(long, help_heading = "Decision", value_parser = OsStringValueParser::new().try_map(ApiKey::try_new), help = format!("TypeSafe API key; required, here or in the variable, while the decision model has questions left [env: {API_KEY}]"))]
     api_key: Option<ApiKey>,
-    #[arg(long, help_heading = "Decision", value_parser = OsStringValueParser::new().try_map(BaseUrl::try_new), help = format!("TypeSafe API base URL, an absolute URL [default: https://api.typesafe.ai] [env: {BASE_URL}]"))]
+    #[arg(long, help_heading = "Decision", value_parser = OsStringValueParser::new().try_map(BaseUrl::try_new), help = format!("TypeSafe API base URL, an absolute URL [default: {}] [env: {BASE_URL}]", BaseUrl::default()))]
     base_url: Option<BaseUrl>,
-    #[arg(long, help_heading = "Decision", value_parser = OsStringValueParser::new().try_map(Timeout::try_new), help = format!("Seconds each request to the TypeSafe API may take; inf for no limit [default: 90] [env: {TIMEOUT}]"))]
+    #[arg(long, help_heading = "Decision", value_parser = OsStringValueParser::new().try_map(Timeout::try_new), help = format!("Seconds each request to the TypeSafe API may take; inf for no limit [default: {}] [env: {TIMEOUT}]", Timeout::default()))]
     timeout: Option<Timeout>,
     #[arg(short, long, help_heading = "Decision", value_name = "N", value_parser = OsStringValueParser::new().try_map(Concurrency::try_new), help = format!("Most jev requests in flight at once [default: {}] [env: {CONCURRENCY}]", Concurrency::default()))]
     concurrency: Option<Concurrency>,
@@ -239,7 +1029,7 @@ struct RunArgs {
     /// Exit 0 even when findings are confirmed
     #[arg(long)]
     exit_zero: bool,
-    /// Print the findings and nothing else
+    /// Print the findings and nothing else: with --format text, leave out the summary and the count of verdicts
     #[arg(short, long)]
     quiet: bool,
     /// Print the confirmed findings as a listing, the whole review as JSON, or the confirmed findings as markdown [default: text]
@@ -251,7 +1041,7 @@ struct RunArgs {
 
 #[derive(Debug, clap::Args)]
 struct AgentArgs {
-    #[arg(long, value_name = "VENDOR/MODEL", value_parser = OsStringValueParser::new().try_map(agent::ModelReference::try_new), help = format!("Model that judges the findings, as rig names it, such as anthropic/claude-opus-5-5, openai/gpt-5, llamacpp/qwen3 or chatgpt/gpt-6.2-sol; its key and base URL are read from its vendor's own variables, such as ANTHROPIC_API_KEY and OPENAI_BASE_URL, and chatgpt's from the sign-in of auth login when CHATGPT_ACCESS_TOKEN is unset [env: {AGENT_MODEL}]"))]
+    #[arg(long, value_name = "VENDOR/MODEL", value_parser = OsStringValueParser::new().try_map(agent::ModelReference::try_new), help = format!("Model that judges the findings, as rig names it, such as anthropic/claude-opus-5-5, openai/gpt-5, llamacpp/qwen3 or chatgpt/gpt-6.2-sol; its key and base URL are read from its vendor's own variables, such as ANTHROPIC_API_KEY and OPENAI_BASE_URL, and chatgpt's from the sign-in of auth login when CHATGPT_ACCESS_TOKEN is unset; required, here or in the variable, without --skip-agent; see `{}` [env: {AGENT_MODEL}]", Topic::Agent))]
     agent_model: Option<agent::ModelReference>,
     /// Ask no model to judge the findings, and report every finding jev gave that has no rejection
     #[arg(long, conflicts_with = "agent_model")]
@@ -1375,6 +2165,14 @@ async fn run(cli: Cli) -> Result<u8, Error> {
         Command::Sessions => cmd_sessions(),
         Command::Show { session, format } => cmd_show(session, format),
         Command::Auth { action } => cmd_auth(action, &agent::Credentials::in_config_dir()?).await,
+        Command::Docs { topic } => {
+            let text = match topic {
+                Some(topic) => topic.text()?,
+                None => Topic::listing(),
+            };
+            anstream::print!("{text}");
+            Ok(EXIT_CLEAN)
+        }
     }
 }
 

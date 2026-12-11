@@ -70,6 +70,12 @@ impl BaseUrl {
     }
 }
 
+impl std::fmt::Display for BaseUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0.as_str().trim_end_matches('/'))
+    }
+}
+
 /// How long one request to jev may take, or no limit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Timeout(Option<Duration>);
@@ -77,6 +83,16 @@ pub struct Timeout(Option<Duration>);
 impl Default for Timeout {
     fn default() -> Timeout {
         Timeout(Some(Duration::from_secs(90)))
+    }
+}
+
+/// A timeout reads as --timeout takes it: its seconds, or inf.
+impl std::fmt::Display for Timeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Some(limit) => limit.as_secs_f64().fmt(f),
+            None => f.write_str("inf"),
+        }
     }
 }
 

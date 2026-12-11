@@ -3,7 +3,8 @@ pub mod rust;
 pub mod shell;
 
 use std::collections::BTreeSet;
-use std::sync::LazyLock;
+
+use strum::VariantArray;
 
 use crate::lines::LineRange;
 use crate::rules::Language;
@@ -146,54 +147,84 @@ fn python_regex(pattern: &str) -> regex::Regex {
     regex::Regex::new(&pattern).expect("a valid shebang pattern")
 }
 
-static SHEBANGS: LazyLock<Vec<(Language, Vec<regex::Regex>)>> = LazyLock::new(|| {
-    vec![
-        (
-            Language::Python,
-            vec![
-                python_regex(r"^#!\S*/python[\d.]*(\s|$)"),
-                python_regex(r"^#!\S*/env\s+(-\S+\s+)*python[\d.]*(\s|$)"),
-                python_regex(r"^#!/usr/bin/env.*uv.*run"),
-            ],
-        ),
-        (
-            Language::Sh,
-            vec![
-                python_regex(r"^#!\S*/sh(\s|$)"),
-                python_regex(r"^#!\S*/env\s+(-\S+\s+)*sh(\s|$)"),
-            ],
-        ),
-    ]
-});
+/// What marks a file as being in a language: any one of these.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Detection {
+    pub file_names: &'static [&'static str],
+    /// File name suffixes, without their dot.
+    pub extensions: &'static [&'static str],
+    /// Regexes, in Python's syntax, of the file's first line.
+    pub first_lines: &'static [&'static str],
+}
 
-pub fn detect(path: &SourcePath, source: &str) -> BTreeSet<Language> {
-    let mut found = BTreeSet::new();
-    if matches!(path.file_name(), "justfile" | "Justfile" | ".justfile") {
-        found.insert(Language::Just);
+pub fn detection(language: Language) -> Detection {
+    match language {
+        Language::Rust => Detection {
+            file_names: &[],
+            extensions: &["rs"],
+            first_lines: &[],
+        },
+        Language::Python => Detection {
+            file_names: &[],
+            extensions: &["py"],
+            first_lines: &[
+                r"^#!\S*/python[\d.]*(\s|$)",
+                r"^#!\S*/env\s+(-\S+\s+)*python[\d.]*(\s|$)",
+                r"^#!/usr/bin/env.*uv.*run",
+            ],
+        },
+        Language::Sh => Detection {
+            file_names: &[],
+            extensions: &[],
+            first_lines: &[r"^#!\S*/sh(\s|$)", r"^#!\S*/env\s+(-\S+\s+)*sh(\s|$)"],
+        },
+        Language::Just => Detection {
+            file_names: &["justfile", "Justfile", ".justfile"],
+            extensions: &["just"],
+            first_lines: &[],
+        },
+        Language::Markdown => Detection {
+            file_names: &[],
+            extensions: &["md"],
+            first_lines: &[],
+        },
     }
-    match path.extension() {
-        Some("rs") => {
-            found.insert(Language::Rust);
-        }
-        Some("py") => {
-            found.insert(Language::Python);
-        }
-        Some("just") => {
-            found.insert(Language::Just);
-        }
-        Some("md") => {
-            found.insert(Language::Markdown);
-        }
-        _ => {}
+}
+
+/// Every language's detection, its first-line regexes compiled once.
+pub struct Detector(Vec<(Language, Detection, Vec<regex::Regex>)>);
+
+impl Default for Detector {
+    fn default() -> Detector {
+        Detector(
+            Language::VARIANTS
+                .iter()
+                .map(|language| {
+                    let marks = detection(*language);
+                    let first_lines = marks.first_lines.iter().map(|p| python_regex(p)).collect();
+                    (*language, marks, first_lines)
+                })
+                .collect(),
+        )
     }
-    let first = source.lines().next().unwrap_or_default();
-    found.extend(
-        SHEBANGS
+}
+
+impl Detector {
+    /// The languages a file is in, by its path and first line.
+    pub fn detect(&self, path: &SourcePath, source: &str) -> BTreeSet<Language> {
+        let first = source.lines().next().unwrap_or_default();
+        self.0
             .iter()
-            .filter(|(_, patterns)| patterns.iter().any(|p| p.is_match(first)))
-            .map(|(language, _)| *language),
-    );
-    found
+            .filter(|(_, marks, first_lines)| {
+                marks.file_names.contains(&path.file_name())
+                    || path
+                        .extension()
+                        .is_some_and(|extension| marks.extensions.contains(&extension))
+                    || first_lines.iter().any(|p| p.is_match(first))
+            })
+            .map(|(language, _, _)| *language)
+            .collect()
+    }
 }
 
 pub fn ranges(language: Language, source: &[u8]) -> Syntax<Vec<LineRange>> {

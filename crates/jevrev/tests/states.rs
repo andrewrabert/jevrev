@@ -28,31 +28,32 @@ fn language_name(language: Language) -> &'static str {
 
 #[test]
 fn files_tile_into_the_captured_ranges() {
+    let detector = languages::Detector::default();
     for name in ["sample.py", "sample.rs", "script.sh"] {
         let directory = fixtures().join("states");
         let source = std::fs::read_to_string(directory.join(name)).unwrap();
         let expected: serde_json::Value =
             serde_json::from_slice(&std::fs::read(directory.join(format!("{name}.json"))).unwrap())
                 .unwrap();
-        let found: serde_json::Map<String, serde_json::Value> =
-            languages::detect(&SourcePath::new(name).unwrap(), &source)
-                .into_iter()
-                .map(|language| {
-                    let languages::Syntax::Valid(ranges) =
-                        languages::ranges(language, source.as_bytes())
-                    else {
-                        panic!("{name} is not valid {}", language_name(language));
-                    };
-                    let ranges = ranges
-                        .iter()
-                        .map(|r| serde_json::json!([r.start(), r.end()]))
-                        .collect();
-                    (
-                        language_name(language).to_string(),
-                        serde_json::Value::Array(ranges),
-                    )
-                })
-                .collect();
+        let found: serde_json::Map<String, serde_json::Value> = detector
+            .detect(&SourcePath::new(name).unwrap(), &source)
+            .into_iter()
+            .map(|language| {
+                let languages::Syntax::Valid(ranges) =
+                    languages::ranges(language, source.as_bytes())
+                else {
+                    panic!("{name} is not valid {}", language_name(language));
+                };
+                let ranges = ranges
+                    .iter()
+                    .map(|r| serde_json::json!([r.start(), r.end()]))
+                    .collect();
+                (
+                    language_name(language).to_string(),
+                    serde_json::Value::Array(ranges),
+                )
+            })
+            .collect();
         assert_eq!(serde_json::Value::Object(found), expected, "{name}");
     }
 }
