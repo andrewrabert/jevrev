@@ -1,7 +1,6 @@
 use std::collections::BTreeSet;
 
 use gix::objs::FindExt as _;
-use gix::odb::pack;
 
 use super::Pack;
 use crate::error::Cause;
@@ -112,19 +111,23 @@ pub fn pack(
             .try_find(&id, &mut buffer)
             .map_err(find(id))?
             .ok_or_else(|| missing(id))?;
-        let count = pack::data::output::Count::from_data(id, None);
+        let count = gix_pack::data::output::Count::from_data(id, None);
         entries.push(
-            pack::data::output::Entry::from_data(&count, &data, gix::zlib::Compression::DEFAULT)
-                .map_err(write_error)?,
+            gix_pack::data::output::Entry::from_data(
+                &count,
+                &data,
+                gix::zlib::Compression::DEFAULT,
+            )
+            .map_err(write_error)?,
         );
     }
     let mut bytes = Vec::new();
     let num_entries = u32::try_from(entries.len()).expect("a pack holds fewer than 2^32 objects");
-    let mut writer = pack::data::output::bytes::FromEntriesIter::new(
+    let mut writer = gix_pack::data::output::bytes::FromEntriesIter::new(
         std::iter::once(Ok(entries)),
         &mut bytes,
         num_entries,
-        pack::data::Version::V2,
+        gix_pack::data::Version::V2,
         gix::hash::Kind::Sha1,
     );
     for written in &mut writer {

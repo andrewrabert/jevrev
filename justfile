@@ -36,5 +36,9 @@ install:
   cargo install --force --path crates/jevrev
 
 [group: 'check']
+machete:
+  cargo machete
+
+[group: 'check']
 clippy:
   cargo clippy --workspace --all-targets --all-features -- --deny warnings
