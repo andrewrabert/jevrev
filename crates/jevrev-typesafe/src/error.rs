@@ -19,10 +19,10 @@ pub enum JevError {
     EmptyModel,
     /// The endpoint is not an http or https URL. Fix the endpoint.
     InvalidEndpoint,
-    /// The structure is not JSON, or holds a number that is not finite. Fix the JSON.
-    NotJson,
-    /// The structure is JSON but not an object or array. Send it as text instead.
-    NotStructure,
+    /// The fields do not serialize. Give fields with string keys.
+    Unserializable,
+    /// The fields are not named fields or a list. Give them as text instead.
+    NotFields,
     /// A value nests deeper than the nesting limit. Flatten it.
     TooDeep {
         /// How deeply it nests.
@@ -190,10 +190,8 @@ impl fmt::Display for JevError {
             JevError::InvalidEndpoint => {
                 write!(formatter, "the endpoint is not an http or https URL")
             }
-            JevError::NotJson => write!(formatter, "the structure is not JSON with finite numbers"),
-            JevError::NotStructure => {
-                write!(formatter, "the structure is not a JSON object or array")
-            }
+            JevError::Unserializable => write!(formatter, "the fields do not serialize"),
+            JevError::NotFields => write!(formatter, "the fields are not named fields or a list"),
             JevError::TooDeep { nesting, limit } => {
                 write!(
                     formatter,

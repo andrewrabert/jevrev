@@ -240,8 +240,10 @@ async fn refusals_beyond_the_retry_count_return_an_error_stating_the_attempts() 
 // Behaviour 11
 #[tokio::test(start_paused = true)]
 async fn a_too_long_answer_is_sent_once_and_returns_a_too_long_error() {
-    let server =
-        Server::start(|_| Reply::status(400).body(r#"{"detail":"max_tokens_exceeded"}"#)).await;
+    let server = Server::start(|_| {
+        Reply::status(400).body(r#"{"detail":{"error_type":"max_tokens_exceeded"}}"#)
+    })
+    .await;
     let client = client(&server, 1);
     let error = ask(&client, small())
         .await

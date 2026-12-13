@@ -7,9 +7,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use jevrev_typesafe::{
-    ApiKey, Assets, Client, Concurrency, ContextLength, Endpoint, Entry, JevError, Model,
+    ApiKey, Assets, Client, Concurrency, ContextLength, Endpoint, Instructions, JevError, Model,
     NoulQuestion, Question, QuestionName, Questions, Request, RequestTimeout, Response, State,
-    Text, UserAgent,
+    UserAgent,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -27,17 +27,16 @@ pub const USER_AGENT: &str = "tests/1.2.3-dev+abc1234";
 pub struct Reply {
     status: u16,
     headers: Vec<(String, String)>,
-    body: Option<String>,
+    body: String,
     delay: Duration,
 }
 
 impl Reply {
-    /// 200 with a Noul answer for every question asked.
     pub fn answer() -> Reply {
         Reply {
             status: 200,
             headers: Vec::new(),
-            body: None,
+            body: r#"{"model":"jev-1.14.0","answers":{"q0":{"type":"noul","noul":0.5}},"usage":{"input_tokens":1,"output_tokens":1}}"#.to_owned(),
             delay: Duration::ZERO,
         }
     }
@@ -46,7 +45,7 @@ impl Reply {
     pub fn status(status: u16) -> Reply {
         Reply {
             status,
-            body: Some(r#"{"detail":"refused"}"#.to_owned()),
+            body: r#"{"detail":"refused"}"#.to_owned(),
             ..Reply::answer()
         }
     }
@@ -59,7 +58,7 @@ impl Reply {
 
     /// Replaces the body.
     pub fn body(mut self, body: &str) -> Reply {
-        self.body = Some(body.to_owned());
+        body.clone_into(&mut self.body);
         self
     }
 
@@ -69,11 +68,8 @@ impl Reply {
         self
     }
 
-    fn render(&self, request: &[u8]) -> Vec<u8> {
-        let body = match &self.body {
-            Some(body) => body.clone(),
-            None => answers_for(request),
-        };
+    fn render(&self) -> Vec<u8> {
+        let body = &self.body;
         let mut head = format!(
             "HTTP/1.1 {} Reply\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n",
             self.status,
@@ -87,29 +83,6 @@ impl Reply {
         bytes.extend_from_slice(body.as_bytes());
         bytes
     }
-}
-
-fn answers_for(request: &[u8]) -> String {
-    let parsed: serde_json::Value =
-        serde_json::from_slice(request).expect("the request body is JSON");
-    let mut answers = serde_json::Map::new();
-    if let Some(questions) = parsed
-        .get("questions")
-        .and_then(|questions| questions.as_object())
-    {
-        for name in questions.keys() {
-            answers.insert(
-                name.clone(),
-                serde_json::json!({"type": "noul", "noul": 0.5}),
-            );
-        }
-    }
-    serde_json::json!({
-        "model": "jev-1.14.0",
-        "answers": answers,
-        "usage": {"input_tokens": request.len() as u64 / 4, "output_tokens": 1}
-    })
-    .to_string()
 }
 
 /// One request as the stand-in received it.
@@ -229,7 +202,7 @@ async fn serve<F>(
     if !reply.delay.is_zero() {
         tokio::time::sleep(reply.delay).await;
     }
-    let _ = stream.write_all(&reply.render(&body)).await;
+    let _ = stream.write_all(&reply.render()).await;
     let _ = stream.shutdown().await;
 }
 
@@ -273,7 +246,7 @@ pub fn request(state: &str, instructions: &[&str]) -> Request {
         .iter()
         .enumerate()
         .map(|(index, text)| {
-            let noul = NoulQuestion::new(Entry::Text(Text::new(text)), None).expect("noul");
+            let noul = NoulQuestion::new(Instructions::text(text), None).expect("noul");
             (
                 QuestionName::new(&format!("q{index}")),
                 Question::Noul(noul),
@@ -282,7 +255,7 @@ pub fn request(state: &str, instructions: &[&str]) -> Request {
         .collect();
     Request::new(
         Model::new("jev-latest").expect("model"),
-        State::new(Entry::Text(Text::new(state))),
+        State::text(state),
         Questions::new(questions).expect("questions"),
         Assets::new(Vec::new()).expect("assets"),
         ContextLength::Default,

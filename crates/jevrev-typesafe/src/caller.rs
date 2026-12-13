@@ -9,7 +9,6 @@ use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use crate::error::JevError;
-use crate::wire;
 
 /// A run of ASCII letters up to this long is one token.
 const ASCII_RUN_ONE_TOKEN_LONGEST: u64 = 8;
@@ -169,7 +168,7 @@ impl fmt::Display for OptionName {
     }
 }
 
-/// Natural-language text: a string state, instructions, or a description.
+/// Text whose tokens are estimated.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Text {
     text: String,
@@ -182,10 +181,6 @@ impl Text {
         Text {
             text: text.to_owned(),
         }
-    }
-
-    pub(crate) fn as_str(&self) -> &str {
-        &self.text
     }
 
     /// The estimated input tokens of this text, by the crate's token-estimate rules.
@@ -242,33 +237,6 @@ impl Text {
     /// How many times an asset reference appears in this text.
     pub(crate) fn uses_of(&self, reference: &AssetReference) -> Count {
         Count::new(self.text.matches(reference.as_str()).count())
-    }
-}
-
-/// JSON structure: an object or array of finite values, nested at most `NESTING_LIMIT` levels,
-/// held as compact JSON.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Structure {
-    json: Text,
-    nesting: Nesting,
-}
-
-impl Structure {
-    /// Parses JSON text into a structure; rejects non-JSON, non-finite numbers, values that are
-    /// not an object or array, and nesting beyond `NESTING_LIMIT`.
-    pub fn parse(json: &str) -> Result<Structure, JevError> {
-        let (json, nesting) = wire::parse_structure(json)?;
-        Ok(Structure { json, nesting })
-    }
-
-    /// The compact JSON, as text to count or send.
-    pub(crate) fn json(&self) -> &Text {
-        &self.json
-    }
-
-    /// How deeply the structure nests.
-    pub(crate) fn nesting(&self) -> Nesting {
-        self.nesting
     }
 }
 

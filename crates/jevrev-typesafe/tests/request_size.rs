@@ -65,7 +65,12 @@ async fn a_longest_question_at_the_warning_share_of_the_per_question_limit_logs_
 #[tokio::test]
 async fn all_questions_at_the_warning_share_of_the_per_request_limit_log_a_warning_and_send() {
     capture_logs();
-    let server = Server::start(|_| Reply::answer()).await;
+    let server = Server::start(|_| {
+        Reply::answer().body(
+            r#"{"model":"jev-1.14.0","answers":{"q0":{"type":"noul","noul":0.5},"q1":{"type":"noul","noul":0.5},"q2":{"type":"noul","noul":0.5}},"usage":{"input_tokens":1,"output_tokens":1}}"#,
+        )
+    })
+    .await;
     let client = client(&server, 1);
     // Each question: 18 + 19,900 = 19,918. All: 1 + 3 * 19,918 + 270 = 60,025, at least 90%
     // and under 120% of 64,000; one: 1 + 19,918 + 270 = 20,189, under 90% of 32,000.
