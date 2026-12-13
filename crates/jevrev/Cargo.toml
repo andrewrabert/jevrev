@@ -29,7 +29,6 @@ indexmap.workspace = true
 jiff.workspace = true
 minijinja.workspace = true
 nutype.workspace = true
-octocrab.workspace = true
 postcard.workspace = true
 redb.workspace = true
 regex.workspace = true

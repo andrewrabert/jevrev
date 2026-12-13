@@ -1,7 +1,9 @@
 use crate::id::GitObjectId;
 
 #[nutype::nutype(
-    validate(regex = r"^[^\s\x00-\x1f\x7f-][^\s\x00-\x1f\x7f]*$"),
+    validate(predicate = |s: &str| !s.is_empty()
+        && !s.starts_with('-')
+        && !s.chars().any(|c| c.is_whitespace() || c.is_ascii_control())),
     derive(Debug, Clone, PartialEq, Eq, Display, Deref, Serialize, Deserialize)
 )]
 pub struct GitRevision(String);
