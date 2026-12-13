@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use indexmap::IndexMap;
 use jevrev_typesafe::{
-    Assets, ContextLength, Endpoint, Entry, NoulCriteria, NoulQuestion, QuestionName,
-    RequestTimeout, State, Structure, Text,
+    Assets, ContextLength, Criterion, Endpoint, NoulCriteria, NoulQuestion, QuestionName,
+    RequestTimeout, State,
 };
 
 use crate::Error;
@@ -211,15 +211,14 @@ impl Question {
             instructions,
             criteria,
         } = self;
-        let instructions = serde_json::to_string(instructions).expect("instructions serialize");
         let criteria = criteria.as_ref().map(|criteria| {
             NoulCriteria::new(
-                Entry::Text(Text::new(&criteria.when_true)),
-                Entry::Text(Text::new(&criteria.when_false)),
+                Criterion::text(&criteria.when_true),
+                Criterion::text(&criteria.when_false),
             )
         });
         Ok(jevrev_typesafe::Question::Noul(NoulQuestion::new(
-            Entry::Structure(Structure::parse(&instructions)?),
+            jevrev_typesafe::Instructions::fields(instructions)?,
             criteria,
         )?))
     }
@@ -335,7 +334,7 @@ impl Client {
             .collect::<Result<_, Error>>()?;
         let request = jevrev_typesafe::Request::new(
             jevrev_typesafe::Model::new(self.model.as_str())?,
-            State::new(Entry::Text(Text::new(state))),
+            State::text(state),
             jevrev_typesafe::Questions::new(typed)?,
             Assets::new(Vec::new())?,
             ContextLength::Default,
@@ -384,6 +383,8 @@ mod tests {
     use crate::decision::ask::{Criteria, Instructions};
     use crate::decision::cache::{Cache, CacheFile, CacheKey};
     use crate::scan::Concurrency;
+
+    const MODEL: &str = "jev-1.14.0";
 
     const RESPONSE: &str = r#"{"model": "jev-1.14.0", "answers": {"q1": {"type": "noul", "noul": 0.25}}, "usage": {"input_tokens": 10, "output_tokens": 1}}"#;
 
@@ -463,7 +464,7 @@ mod tests {
         Client::new(
             &ApiKey::try_new("key").unwrap(),
             jev,
-            Model::try_new("fartburger").unwrap(),
+            Model::try_new(MODEL).unwrap(),
             Timeout::default(),
             Concurrency::default(),
             caches,
@@ -505,7 +506,7 @@ mod tests {
             *sent.lock().unwrap(),
             [
                 serde_json::json!({
-                    "model": "fartburger",
+                    "model": MODEL,
                     "state": "s",
                     "questions": {"q1": {
                         "type": "noul",
@@ -514,7 +515,7 @@ mod tests {
                     }},
                 }),
                 serde_json::json!({
-                    "model": "fartburger",
+                    "model": MODEL,
                     "state": "s",
                     "questions": {"q1": {
                         "type": "noul",
@@ -866,7 +867,7 @@ mod tests {
     #[test]
     fn a_cache_key_is_the_url_model_state_and_question() {
         let url = url::Url::parse("https://jev.test/a").unwrap();
-        let model = Model::try_new("m").unwrap();
+        let model = Model::try_new(MODEL).unwrap();
         let question = |task: &str| Question::Noul {
             instructions: Instructions {
                 task: task.into(),
@@ -883,7 +884,12 @@ mod tests {
                 "s",
                 &question("t"),
             ),
-            CacheKey::new(&url, &Model::try_new("n").unwrap(), "s", &question("t")),
+            CacheKey::new(
+                &url,
+                &Model::try_new("jev-1.13.0").unwrap(),
+                "s",
+                &question("t"),
+            ),
             CacheKey::new(&url, &model, "z", &question("t")),
             CacheKey::new(&url, &model, "s", &question("u")),
         ] {

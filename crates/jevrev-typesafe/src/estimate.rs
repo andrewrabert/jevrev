@@ -5,7 +5,9 @@ use std::fmt;
 
 use crate::caller::{Bytes, Share, Text, Tokens};
 use crate::error::JevError;
-use crate::question::{Assets, ContextLength, Entry, Request};
+use serde_json::Value;
+
+use crate::question::{Assets, ContextLength, Request, State};
 use crate::wire::{self, Body};
 
 /// The per-question context limit: the state plus one question.
@@ -62,7 +64,7 @@ impl Estimate {
     /// Estimates the state plus the longest question, and the state plus all questions.
     fn of(request: &Request) -> Estimate {
         let assets = request.assets();
-        let state = counted(state_text(request.state().entry()), assets);
+        let state = counted(&state_text(request.state()), assets);
         let questions: Vec<Tokens> = request
             .questions()
             .iter()
@@ -87,11 +89,11 @@ impl Estimate {
     }
 }
 
-/// The text a state is counted over: a string state itself, or structure's compact JSON.
-fn state_text(entry: &Entry) -> &Text {
-    match entry {
-        Entry::Text(text) => text,
-        Entry::Structure(structure) => structure.json(),
+/// The text a state is counted over: the text itself, or its fields as sent.
+fn state_text(state: &State) -> Text {
+    match state.value() {
+        Value::String(text) => Text::new(text),
+        fields => Text::new(&fields.to_string()),
     }
 }
 

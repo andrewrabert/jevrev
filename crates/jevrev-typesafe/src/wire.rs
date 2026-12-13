@@ -6,7 +6,6 @@ use std::time::Duration;
 
 use reqwest::StatusCode;
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, RETRY_AFTER};
-use serde_json::{Map, Value};
 use tokio::sync::{Semaphore, SemaphorePermit};
 
 use crate::answer::{
@@ -14,15 +13,13 @@ use crate::answer::{
 };
 use crate::caller::{
     ApiKey, Bytes, ClockTime, Concurrency, Confidence, Detail, ExpectedScore, Fraction, Level,
-    Model, Nesting, Probability, QuestionName, Text, Tokens, UserAgent, Wait,
+    Model, Probability, QuestionName, Text, Tokens, UserAgent, Wait,
 };
 use crate::clock::Waiting;
 use crate::error::JevError;
 use crate::estimate::{BODY_SIZE_LIMIT, SizedRequest};
 use crate::pacing::{AskedWait, Refusal};
-use crate::question::{
-    ContextLength, Entry, ImageFormat, NESTING_LIMIT, Question, Questions, Request,
-};
+use crate::question::{ContextLength, Question, Questions, Request};
 
 /// The System One endpoint jev documents.
 pub const SYSTEM_ONE_ENDPOINT: &str = "https://api.typesafe.ai/v1/systemone";
@@ -42,12 +39,9 @@ const MILLISECONDS_PER_SECOND: f64 = 1_000.0;
 const SECONDS_PER_SECOND: f64 = 1.0;
 /// The status jev answers when overloaded.
 const STATUS_OVERLOADED: u16 = 529;
-/// The code in a 400 body that means the request is longer than the context length.
 const MAX_TOKENS_EXCEEDED: &str = "max_tokens_exceeded";
 /// The URL schemes an endpoint may use.
 const HTTP_SCHEMES: [&str; 2] = ["http", "https"];
-/// Characters below this are escaped as \u00XX in JSON strings.
-const CONTROL_CHARACTERS_BELOW: u32 = 0x20;
 
 /// Where requests are sent: an http or https URL.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -231,7 +225,9 @@ fn read(
     }
     let text = String::from_utf8_lossy(body);
     let detail = Detail::new(&text);
-    let error = if status == StatusCode::BAD_REQUEST && text.contains(MAX_TOKENS_EXCEEDED) {
+    let too_long = serde_json::from_slice::<schema::HTTPBadRequestError>(body)
+        .is_ok_and(|failure| failure.detail.error_type() == MAX_TOKENS_EXCEEDED);
+    let error = if status == StatusCode::BAD_REQUEST && too_long {
         JevError::TooLongAnswered { detail }
     } else if status == StatusCode::BAD_REQUEST {
         JevError::BrokenRequestRule { detail }
@@ -269,189 +265,30 @@ fn header_wait(headers: &HeaderMap, name: &str, units_per_second: f64) -> Option
 
 /// Renders a request as its body.
 pub(crate) fn render_body(request: &Request) -> Body {
-    let mut out = String::new();
-    out.push_str("{\"model\":");
-    push_string(&mut out, request.model().as_str());
-    out.push_str(",\"state\":");
-    push_entry(&mut out, request.state().entry());
-    out.push_str(",\"questions\":{");
-    for (index, (name, question)) in request.questions().iter().enumerate() {
-        if index > 0 {
-            out.push(',');
-        }
-        push_string(&mut out, name.as_str());
-        out.push(':');
-        push_question(&mut out, question);
+    Body {
+        text: serde_json::to_string(&schema::SystemOneRequest::of(request))
+            .expect("a request body serializes"),
     }
-    out.push('}');
-    let mut assets = request.assets().iter().peekable();
-    if assets.peek().is_some() {
-        out.push_str(",\"assets\":{");
-        for (index, asset) in assets.enumerate() {
-            if index > 0 {
-                out.push(',');
-            }
-            push_string(&mut out, asset.reference().as_str());
-            out.push_str(":{\"type\":\"image\",\"format\":");
-            push_string(
-                &mut out,
-                match asset.format() {
-                    ImageFormat::Png => "png",
-                    ImageFormat::Jpg => "jpg",
-                },
-            );
-            out.push_str(",\"data_base64\":");
-            push_string(&mut out, asset.data().as_str());
-            out.push('}');
-        }
-        out.push('}');
-    }
-    out.push('}');
-    Body { text: out }
 }
 
 /// Renders one question as compact JSON, as it is sent, for the token estimate.
 pub(crate) fn render_question(question: &Question) -> Text {
-    let mut out = String::new();
-    push_question(&mut out, question);
-    Text::new(&out)
-}
-
-/// Appends one question as compact JSON.
-fn push_question(out: &mut String, question: &Question) {
-    match question {
-        Question::Noul(noul) => {
-            out.push_str("{\"type\":\"noul\",\"instructions\":");
-            push_entry(out, noul.instructions());
-            if let Some(criteria) = noul.criteria() {
-                out.push_str(",\"criteria\":{\"true\":");
-                push_entry(out, criteria.yes());
-                out.push_str(",\"false\":");
-                push_entry(out, criteria.no());
-                out.push('}');
-            }
-            out.push('}');
-        }
-        Question::Choice(choice) => {
-            out.push_str("{\"type\":\"choice\",\"instructions\":");
-            push_entry(out, choice.instructions());
-            out.push_str(",\"criteria\":{");
-            for (index, (name, description)) in choice.options().iter().enumerate() {
-                if index > 0 {
-                    out.push(',');
-                }
-                push_string(out, name.as_str());
-                out.push(':');
-                push_entry(out, description);
-            }
-            out.push_str("}}");
-        }
-        Question::Score(score) => {
-            out.push_str("{\"type\":\"score\",\"instructions\":");
-            push_entry(out, score.instructions());
-            out.push_str(",\"criteria\":[");
-            for (index, level) in score.levels().iter().enumerate() {
-                if index > 0 {
-                    out.push(',');
-                }
-                push_entry(out, level);
-            }
-            out.push_str("]}");
-        }
-        Question::Box(found) => {
-            out.push_str("{\"type\":\"box\",\"instructions\":");
-            push_entry(out, found.instructions());
-            out.push('}');
-        }
-    }
-}
-
-/// Appends text as a JSON string, or structure as its compact JSON.
-fn push_entry(out: &mut String, entry: &Entry) {
-    match entry {
-        Entry::Text(text) => push_string(out, text.as_str()),
-        Entry::Structure(structure) => out.push_str(structure.json().as_str()),
-    }
-}
-
-/// Appends text as a JSON string.
-fn push_string(out: &mut String, text: &str) {
-    out.push('"');
-    for character in text.chars() {
-        match character {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{08}' => out.push_str("\\b"),
-            '\u{0C}' => out.push_str("\\f"),
-            control if u32::from(control) < CONTROL_CHARACTERS_BELOW => {
-                out.push_str(&format!("\\u{:04x}", u32::from(control)));
-            }
-            other => out.push(other),
-        }
-    }
-    out.push('"');
-}
-
-/// Parses caller JSON into compact JSON and its nesting, enforcing the request rules.
-pub(crate) fn parse_structure(json: &str) -> Result<(Text, Nesting), JevError> {
-    let value: Value = serde_json::from_str(json).map_err(|_| JevError::NotJson)?;
-    if !(value.is_object() || value.is_array()) {
-        return Err(JevError::NotStructure);
-    }
-    let nesting = nesting_of(&value);
-    if nesting > NESTING_LIMIT {
-        return Err(JevError::TooDeep {
-            nesting,
-            limit: NESTING_LIMIT,
-        });
-    }
-    let compact = serde_json::to_string(&value).map_err(|_| JevError::NotJson)?;
-    Ok((Text::new(&compact), nesting))
-}
-
-/// How many levels of objects and arrays a JSON value nests.
-fn nesting_of(value: &Value) -> Nesting {
-    match value {
-        Value::Array(items) => items
-            .iter()
-            .map(nesting_of)
-            .max()
-            .unwrap_or(Nesting::FLAT)
-            .deeper(),
-        Value::Object(fields) => fields
-            .values()
-            .map(nesting_of)
-            .max()
-            .unwrap_or(Nesting::FLAT)
-            .deeper(),
-        _ => Nesting::FLAT,
-    }
+    Text::new(
+        &serde_json::to_string(&schema::Question::of(question)).expect("a question serializes"),
+    )
 }
 
 /// Parses a success body into a response with exactly one answer per question asked.
 fn parse_response(body: &[u8], questions: &Questions) -> Result<Response, JevError> {
-    let value: Value =
-        serde_json::from_slice(body).map_err(|_| malformed("the response body is not JSON"))?;
-    let model = value
-        .get("model")
-        .and_then(Value::as_str)
-        .ok_or_else(|| malformed("the response names no model"))?;
-    let model = Model::new(model).map_err(|_| malformed("the response names an empty model"))?;
-    let usage = value
-        .get("usage")
-        .ok_or_else(|| malformed("the response has no usage"))?;
+    let body: schema::SystemOneResponse =
+        serde_json::from_slice(body).map_err(|error| malformed(&error.to_string()))?;
+    let model =
+        Model::new(&body.model).map_err(|_| malformed("the response names an empty model"))?;
     let usage = Usage::new(
-        tokens(usage, "input_tokens")?,
-        tokens(usage, "output_tokens")?,
+        Tokens::new(body.usage.input_tokens),
+        Tokens::new(body.usage.output_tokens),
     );
-    let given = value
-        .get("answers")
-        .and_then(Value::as_object)
-        .ok_or_else(|| malformed("the response has no answers"))?;
-    for name in given.keys() {
+    for name in body.answers.keys() {
         let name = QuestionName::new(name);
         if questions.iter().all(|(asked, _)| *asked != name) {
             return Err(JevError::UnaskedAnswer { name });
@@ -459,7 +296,8 @@ fn parse_response(body: &[u8], questions: &Questions) -> Result<Response, JevErr
     }
     let mut answers = Vec::new();
     for (name, question) in questions.iter() {
-        let answer = given
+        let answer = body
+            .answers
             .get(name.as_str())
             .ok_or_else(|| JevError::MissingAnswer { name: name.clone() })?;
         answers.push((name.clone(), parse_answer(answer, question)?));
@@ -468,14 +306,19 @@ fn parse_response(body: &[u8], questions: &Questions) -> Result<Response, JevErr
 }
 
 /// Parses one answer; its type must match its question's.
-fn parse_answer(answer: &Value, question: &Question) -> Result<Answer, JevError> {
-    let kind = answer
-        .get("type")
-        .and_then(Value::as_str)
-        .ok_or_else(|| malformed("an answer has no type"))?;
-    match (question, kind) {
-        (Question::Noul(_), "noul") => Ok(Answer::Noul(Probability::new(number(answer, "noul")?)?)),
-        (Question::Choice(choice), "choice") => {
+fn parse_answer(answer: &schema::Answer, question: &Question) -> Result<Answer, JevError> {
+    match (question, answer) {
+        (Question::Noul(_), schema::Answer::Noul(schema::NoulAnswer { noul })) => {
+            Ok(Answer::Noul(Probability::new(*noul)?))
+        }
+        (
+            Question::Choice(choice),
+            schema::Answer::Choice(schema::ChoiceAnswer {
+                choice: chosen,
+                confidence,
+                probabilities,
+            }),
+        ) => {
             let options = choice.options();
             let offered = |key: &str| {
                 options
@@ -486,61 +329,56 @@ fn parse_answer(answer: &Value, question: &Question) -> Result<Answer, JevError>
                         malformed("a choice answer names an option that was not offered")
                     })
             };
-            let chosen = answer
-                .get("choice")
-                .and_then(Value::as_str)
-                .ok_or_else(|| malformed("a choice answer has no choice"))?;
-            let chosen = offered(chosen)?;
-            let confidence = Confidence::new(number(answer, "confidence")?)?;
-            let mut probabilities = Vec::new();
-            for (key, value) in object(answer, "probabilities")? {
-                probabilities.push((offered(key.as_str())?, probability(value)?));
+            let mut by_option = Vec::new();
+            for (key, probability) in probabilities {
+                by_option.push((offered(key)?, Probability::new(*probability)?));
             }
             Ok(Answer::Choice(ChoiceAnswer::new(
-                chosen,
-                confidence,
-                probabilities,
+                offered(chosen)?,
+                Confidence::new(*confidence)?,
+                by_option,
             )))
         }
-        (Question::Score(score), "score") => {
+        (
+            Question::Score(score),
+            schema::Answer::Score(schema::ScoreAnswer {
+                score: expected,
+                confidence,
+                probabilities,
+            }),
+        ) => {
             let levels = score.levels().len();
-            let expected = ExpectedScore::new(number(answer, "score")?);
-            let confidence = Confidence::new(number(answer, "confidence")?)?;
-            let mut probabilities = Vec::new();
-            for (key, value) in object(answer, "probabilities")? {
-                let index: usize = key
-                    .parse()
-                    .map_err(|_| malformed("a score probability is not keyed by a level number"))?;
-                if index >= levels {
+            let mut by_level = Vec::new();
+            for (index, probability) in probabilities {
+                if *index >= levels {
                     return Err(malformed(
                         "a score probability names a level the question lacks",
                     ));
                 }
-                probabilities.push((Level::new(index), probability(value)?));
+                by_level.push((Level::new(*index), Probability::new(*probability)?));
             }
             Ok(Answer::Score(ScoreAnswer::new(
-                expected,
-                confidence,
-                probabilities,
+                ExpectedScore::new(*expected),
+                Confidence::new(*confidence)?,
+                by_level,
             )))
         }
-        (Question::Box(_), "box") => {
-            let edges = answer
-                .get("box")
-                .ok_or_else(|| malformed("a box answer has no box"))?;
-            let confidence = match answer.get("confidence") {
-                None | Some(Value::Null) => BoxConfidence::NotGiven,
-                Some(value) => BoxConfidence::Given(Confidence::new(
-                    value
-                        .as_f64()
-                        .ok_or_else(|| malformed("a box confidence is not a number"))?,
-                )?),
+        (
+            Question::Box(_),
+            schema::Answer::Box(schema::BoxAnswer {
+                coordinates,
+                confidence,
+            }),
+        ) => {
+            let confidence = match confidence {
+                None => BoxConfidence::NotGiven,
+                Some(confidence) => BoxConfidence::Given(Confidence::new(*confidence)?),
             };
             Ok(Answer::Box(BoxAnswer::new(
-                fraction(edges, "top")?,
-                fraction(edges, "bottom")?,
-                fraction(edges, "left")?,
-                fraction(edges, "right")?,
+                Fraction::new(coordinates.top)?,
+                Fraction::new(coordinates.bottom)?,
+                Fraction::new(coordinates.left)?,
+                Fraction::new(coordinates.right)?,
                 confidence,
             )))
         }
@@ -548,47 +386,216 @@ fn parse_answer(answer: &Value, question: &Question) -> Result<Answer, JevError>
     }
 }
 
-/// A token count from the usage object.
-fn tokens(usage: &Value, field: &str) -> Result<Tokens, JevError> {
-    usage
-        .get(field)
-        .and_then(Value::as_u64)
-        .map(Tokens::new)
-        .ok_or_else(|| malformed("the usage lacks a token count"))
-}
-
-/// A number field of an answer.
-fn number(value: &Value, field: &str) -> Result<f64, JevError> {
-    value
-        .get(field)
-        .and_then(Value::as_f64)
-        .ok_or_else(|| malformed("an answer lacks a number"))
-}
-
-fn object<'a>(value: &'a Value, field: &str) -> Result<&'a Map<String, Value>, JevError> {
-    value
-        .get(field)
-        .and_then(Value::as_object)
-        .ok_or_else(|| malformed("an answer lacks its probabilities"))
-}
-
-/// A probability value.
-fn probability(value: &Value) -> Result<Probability, JevError> {
-    Probability::new(
-        value
-            .as_f64()
-            .ok_or_else(|| malformed("a probability is not a number"))?,
-    )
-}
-
-/// One edge of a box.
-fn fraction(edges: &Value, field: &str) -> Result<Fraction, JevError> {
-    Fraction::new(number(edges, field)?)
-}
-
-/// A malformed-response error saying what was wrong.
 fn malformed(what: &str) -> JevError {
     JevError::MalformedResponse {
         detail: Detail::new(what),
+    }
+}
+
+mod schema {
+    use std::collections::BTreeMap;
+
+    use serde_json::Value;
+
+    use crate::question;
+
+    #[derive(serde::Serialize)]
+    pub(super) struct SystemOneRequest<'r> {
+        model: &'r str,
+        state: &'r Value,
+        questions: BTreeMap<&'r str, Question<'r>>,
+        #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+        assets: BTreeMap<&'r str, Asset<'r>>,
+    }
+
+    impl<'r> SystemOneRequest<'r> {
+        pub(super) fn of(request: &'r question::Request) -> SystemOneRequest<'r> {
+            SystemOneRequest {
+                model: request.model().as_str(),
+                state: request.state().value(),
+                questions: request
+                    .questions()
+                    .iter()
+                    .map(|(name, question)| (name.as_str(), Question::of(question)))
+                    .collect(),
+                assets: request
+                    .assets()
+                    .iter()
+                    .map(|asset| (asset.reference().as_str(), Asset::of(asset)))
+                    .collect(),
+            }
+        }
+    }
+
+    #[derive(serde::Serialize)]
+    #[serde(tag = "type", rename_all = "lowercase")]
+    pub(super) enum Question<'q> {
+        Noul(NoulQuestion<'q>),
+        Choice(ChoiceQuestion<'q>),
+        Score(ScoreQuestion<'q>),
+        Box(BoxQuestion<'q>),
+    }
+
+    impl<'q> Question<'q> {
+        pub(super) fn of(question: &'q question::Question) -> Question<'q> {
+            match question {
+                question::Question::Noul(noul) => Question::Noul(NoulQuestion {
+                    instructions: noul.instructions().value(),
+                    criteria: noul.criteria().map(|criteria| NoulCriteria {
+                        yes: criteria.yes().value(),
+                        no: criteria.no().value(),
+                    }),
+                }),
+                question::Question::Choice(choice) => Question::Choice(ChoiceQuestion {
+                    instructions: choice.instructions().value(),
+                    criteria: choice
+                        .options()
+                        .iter()
+                        .map(|(name, description)| (name.as_str(), description.value()))
+                        .collect(),
+                }),
+                question::Question::Score(score) => Question::Score(ScoreQuestion {
+                    instructions: score.instructions().value(),
+                    criteria: score
+                        .levels()
+                        .iter()
+                        .map(question::Criterion::value)
+                        .collect(),
+                }),
+                question::Question::Box(found) => Question::Box(BoxQuestion {
+                    instructions: found.instructions().value(),
+                }),
+            }
+        }
+    }
+
+    #[derive(serde::Serialize)]
+    pub(super) struct NoulQuestion<'q> {
+        instructions: &'q Value,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        criteria: Option<NoulCriteria<'q>>,
+    }
+
+    #[derive(serde::Serialize)]
+    struct NoulCriteria<'c> {
+        #[serde(rename = "true")]
+        yes: &'c Value,
+        #[serde(rename = "false")]
+        no: &'c Value,
+    }
+
+    #[derive(serde::Serialize)]
+    pub(super) struct ChoiceQuestion<'q> {
+        instructions: &'q Value,
+        criteria: BTreeMap<&'q str, &'q Value>,
+    }
+
+    #[derive(serde::Serialize)]
+    pub(super) struct ScoreQuestion<'q> {
+        instructions: &'q Value,
+        criteria: Vec<&'q Value>,
+    }
+
+    #[derive(serde::Serialize)]
+    pub(super) struct BoxQuestion<'q> {
+        instructions: &'q Value,
+    }
+
+    #[derive(serde::Serialize)]
+    struct Asset<'a> {
+        #[serde(rename = "type")]
+        kind: &'static str,
+        format: &'static str,
+        data_base64: &'a str,
+    }
+
+    impl<'a> Asset<'a> {
+        fn of(asset: &'a question::Asset) -> Asset<'a> {
+            Asset {
+                kind: "image",
+                format: match asset.format() {
+                    question::ImageFormat::Png => "png",
+                    question::ImageFormat::Jpg => "jpg",
+                },
+                data_base64: asset.data().as_str(),
+            }
+        }
+    }
+
+    #[derive(serde::Deserialize)]
+    pub(super) struct SystemOneResponse {
+        pub(super) model: String,
+        pub(super) answers: BTreeMap<String, Answer>,
+        pub(super) usage: Usage,
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(tag = "type", rename_all = "lowercase")]
+    pub(super) enum Answer {
+        Noul(NoulAnswer),
+        Choice(ChoiceAnswer),
+        Score(ScoreAnswer),
+        Box(BoxAnswer),
+    }
+
+    #[derive(serde::Deserialize)]
+    pub(super) struct NoulAnswer {
+        pub(super) noul: f64,
+    }
+
+    #[derive(serde::Deserialize)]
+    pub(super) struct ChoiceAnswer {
+        pub(super) choice: String,
+        pub(super) confidence: f64,
+        pub(super) probabilities: BTreeMap<String, f64>,
+    }
+
+    #[derive(serde::Deserialize)]
+    pub(super) struct ScoreAnswer {
+        pub(super) score: f64,
+        pub(super) confidence: f64,
+        pub(super) probabilities: BTreeMap<usize, f64>,
+    }
+
+    #[derive(serde::Deserialize)]
+    pub(super) struct BoxAnswer {
+        #[serde(rename = "box")]
+        pub(super) coordinates: BoxCoordinates,
+        pub(super) confidence: Option<f64>,
+    }
+
+    #[derive(serde::Deserialize)]
+    pub(super) struct BoxCoordinates {
+        pub(super) top: f64,
+        pub(super) bottom: f64,
+        pub(super) left: f64,
+        pub(super) right: f64,
+    }
+
+    #[derive(serde::Deserialize)]
+    pub(super) struct Usage {
+        pub(super) input_tokens: u64,
+        pub(super) output_tokens: u64,
+    }
+
+    #[derive(serde::Deserialize)]
+    pub(super) struct HTTPBadRequestError {
+        pub(super) detail: BadRequestDetail,
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    pub(super) enum BadRequestDetail {
+        Message(String),
+        Typed { error_type: String },
+    }
+
+    impl BadRequestDetail {
+        pub(super) fn error_type(&self) -> &str {
+            match self {
+                BadRequestDetail::Message(message) => message,
+                BadRequestDetail::Typed { error_type } => error_type,
+            }
+        }
     }
 }

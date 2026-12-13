@@ -3,9 +3,10 @@
 
 use std::collections::BTreeSet;
 
+use serde_json::Value;
+
 use crate::caller::{
-    AssetReference, Bytes, Count, ImageData, Model, Nesting, OptionName, QuestionName, Structure,
-    Text, Tokens,
+    AssetReference, Bytes, Count, ImageData, Model, Nesting, OptionName, QuestionName, Tokens,
 };
 use crate::error::JevError;
 
@@ -22,66 +23,112 @@ pub(crate) const SCORE_LEVELS_MOST: Count = Count::new(10);
 /// The most bytes all asset references in one request take together.
 pub(crate) const ASSET_REFERENCES_LONGEST: Bytes = Bytes::new(65_536);
 
-/// The value of instructions, a Choice option description, a Score level or a Noul criterion:
-/// text or JSON structure.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Entry {
-    /// Natural-language text.
-    Text(Text),
-    /// A JSON object or array.
-    Structure(Structure),
-}
-
-impl Entry {
-    /// How deeply the entry nests; text does not nest.
-    pub(crate) fn nesting(&self) -> Nesting {
-        match self {
-            Entry::Text(_) => Nesting::FLAT,
-            Entry::Structure(structure) => structure.nesting(),
-        }
-    }
-}
-
-/// The content every question in a request refers to.
+/// What every question in a request is about.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct State {
-    entry: Entry,
+    value: Value,
 }
 
 impl State {
-    /// State from text or structure.
+    /// A state that is text.
     #[must_use]
-    pub fn new(entry: Entry) -> State {
-        State { entry }
+    pub fn text(text: &str) -> State {
+        State {
+            value: Value::String(text.to_owned()),
+        }
     }
 
-    /// The state's content.
-    pub(crate) fn entry(&self) -> &Entry {
-        &self.entry
+    /// A state of named fields, nested at most `NESTING_LIMIT` levels.
+    pub fn fields(fields: impl serde::Serialize) -> Result<State, JevError> {
+        Ok(State {
+            value: checked_fields(fields)?,
+        })
+    }
+
+    pub(crate) fn value(&self) -> &Value {
+        &self.value
+    }
+}
+
+/// What a question asks about the state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Instructions {
+    value: Value,
+}
+
+impl Instructions {
+    /// Instructions that are text.
+    #[must_use]
+    pub fn text(text: &str) -> Instructions {
+        Instructions {
+            value: Value::String(text.to_owned()),
+        }
+    }
+
+    /// Instructions of named fields, nested at most `NESTING_LIMIT` levels.
+    pub fn fields(fields: impl serde::Serialize) -> Result<Instructions, JevError> {
+        Ok(Instructions {
+            value: checked_fields(fields)?,
+        })
+    }
+
+    pub(crate) fn value(&self) -> &Value {
+        &self.value
+    }
+}
+
+/// What one answer means: true or false of a Noul, an option of a Choice, a level of a Score.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Criterion {
+    value: Value,
+}
+
+impl Criterion {
+    /// A criterion that is text.
+    #[must_use]
+    pub fn text(text: &str) -> Criterion {
+        Criterion {
+            value: Value::String(text.to_owned()),
+        }
+    }
+
+    /// A criterion of named fields, nested at most `NESTING_LIMIT` levels.
+    pub fn fields(fields: impl serde::Serialize) -> Result<Criterion, JevError> {
+        Ok(Criterion {
+            value: checked_fields(fields)?,
+        })
+    }
+
+    pub(crate) fn value(&self) -> &Value {
+        &self.value
+    }
+
+    fn nesting(&self) -> Nesting {
+        nesting_of(&self.value)
     }
 }
 
 /// What counts as a yes and what counts as a no for a Noul.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NoulCriteria {
-    yes: Entry,
-    no: Entry,
+    yes: Criterion,
+    no: Criterion,
 }
 
 impl NoulCriteria {
     /// Criteria from a description of a yes and of a no.
     #[must_use]
-    pub fn new(yes: Entry, no: Entry) -> NoulCriteria {
+    pub fn new(yes: Criterion, no: Criterion) -> NoulCriteria {
         NoulCriteria { yes, no }
     }
 
     /// What counts as a yes.
-    pub(crate) fn yes(&self) -> &Entry {
+    pub(crate) fn yes(&self) -> &Criterion {
         &self.yes
     }
 
     /// What counts as a no.
-    pub(crate) fn no(&self) -> &Entry {
+    pub(crate) fn no(&self) -> &Criterion {
         &self.no
     }
 }
@@ -89,14 +136,14 @@ impl NoulCriteria {
 /// A yes/no question or statement, answered with the probability of yes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NoulQuestion {
-    instructions: Entry,
+    instructions: Instructions,
     criteria: Option<NoulCriteria>,
 }
 
 impl NoulQuestion {
     /// A Noul with optional criteria, nested at most `NESTING_LIMIT` levels within its criteria.
     pub fn new(
-        instructions: Entry,
+        instructions: Instructions,
         criteria: Option<NoulCriteria>,
     ) -> Result<NoulQuestion, JevError> {
         if let Some(criteria) = &criteria {
@@ -109,7 +156,7 @@ impl NoulQuestion {
     }
 
     /// The question or statement.
-    pub(crate) fn instructions(&self) -> &Entry {
+    pub(crate) fn instructions(&self) -> &Instructions {
         &self.instructions
     }
 
@@ -122,15 +169,15 @@ impl NoulQuestion {
 /// A question that selects one option from a set the caller defines.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChoiceQuestion {
-    instructions: Entry,
-    options: Vec<(OptionName, Entry)>,
+    instructions: Instructions,
+    options: Vec<(OptionName, Criterion)>,
 }
 
 impl ChoiceQuestion {
     /// A Choice of 1 to 255 uniquely named options, each with a description.
     pub fn new(
-        instructions: Entry,
-        options: Vec<(OptionName, Entry)>,
+        instructions: Instructions,
+        options: Vec<(OptionName, Criterion)>,
     ) -> Result<ChoiceQuestion, JevError> {
         let count = Count::new(options.len());
         if count < CHOICE_OPTIONS_LEAST || count > CHOICE_OPTIONS_MOST {
@@ -160,12 +207,12 @@ impl ChoiceQuestion {
     }
 
     /// What to decide.
-    pub(crate) fn instructions(&self) -> &Entry {
+    pub(crate) fn instructions(&self) -> &Instructions {
         &self.instructions
     }
 
     /// The options, in the caller's order.
-    pub(crate) fn options(&self) -> &[(OptionName, Entry)] {
+    pub(crate) fn options(&self) -> &[(OptionName, Criterion)] {
         &self.options
     }
 }
@@ -173,13 +220,16 @@ impl ChoiceQuestion {
 /// A question that rates content against ordered levels.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScoreQuestion {
-    instructions: Entry,
-    levels: Vec<Entry>,
+    instructions: Instructions,
+    levels: Vec<Criterion>,
 }
 
 impl ScoreQuestion {
     /// A Score of 2 to 10 levels, lowest first.
-    pub fn new(instructions: Entry, levels: Vec<Entry>) -> Result<ScoreQuestion, JevError> {
+    pub fn new(
+        instructions: Instructions,
+        levels: Vec<Criterion>,
+    ) -> Result<ScoreQuestion, JevError> {
         let count = Count::new(levels.len());
         if count < SCORE_LEVELS_LEAST || count > SCORE_LEVELS_MOST {
             return Err(JevError::ScoreLevelCount {
@@ -191,7 +241,7 @@ impl ScoreQuestion {
         criteria_within_nesting(
             levels
                 .iter()
-                .map(Entry::nesting)
+                .map(Criterion::nesting)
                 .max()
                 .unwrap_or(Nesting::FLAT),
         )?;
@@ -202,12 +252,12 @@ impl ScoreQuestion {
     }
 
     /// What to rate.
-    pub(crate) fn instructions(&self) -> &Entry {
+    pub(crate) fn instructions(&self) -> &Instructions {
         &self.instructions
     }
 
     /// The levels, lowest first; a level's number is its position.
-    pub(crate) fn levels(&self) -> &[Entry] {
+    pub(crate) fn levels(&self) -> &[Criterion] {
         &self.levels
     }
 }
@@ -215,18 +265,18 @@ impl ScoreQuestion {
 /// A question that locates what its instructions describe in an image of the request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BoxQuestion {
-    instructions: Entry,
+    instructions: Instructions,
 }
 
 impl BoxQuestion {
     /// A Box from what to locate.
     #[must_use]
-    pub fn new(instructions: Entry) -> BoxQuestion {
+    pub fn new(instructions: Instructions) -> BoxQuestion {
         BoxQuestion { instructions }
     }
 
     /// What to locate.
-    pub(crate) fn instructions(&self) -> &Entry {
+    pub(crate) fn instructions(&self) -> &Instructions {
         &self.instructions
     }
 }
@@ -437,4 +487,39 @@ fn criteria_within_nesting(deepest_value: Nesting) -> Result<(), JevError> {
         });
     }
     Ok(())
+}
+
+/// Fields as sent: an object or array, nested at most `NESTING_LIMIT` levels.
+fn checked_fields(fields: impl serde::Serialize) -> Result<Value, JevError> {
+    let value = serde_json::to_value(fields).map_err(|_| JevError::Unserializable)?;
+    if !(value.is_object() || value.is_array()) {
+        return Err(JevError::NotFields);
+    }
+    let nesting = nesting_of(&value);
+    if nesting > NESTING_LIMIT {
+        return Err(JevError::TooDeep {
+            nesting,
+            limit: NESTING_LIMIT,
+        });
+    }
+    Ok(value)
+}
+
+/// How many levels of objects and arrays nest in a value.
+fn nesting_of(value: &Value) -> Nesting {
+    match value {
+        Value::Array(items) => items
+            .iter()
+            .map(nesting_of)
+            .max()
+            .unwrap_or(Nesting::FLAT)
+            .deeper(),
+        Value::Object(fields) => fields
+            .values()
+            .map(nesting_of)
+            .max()
+            .unwrap_or(Nesting::FLAT)
+            .deeper(),
+        _ => Nesting::FLAT,
+    }
 }

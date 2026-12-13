@@ -23,14 +23,14 @@ pub use answer::{
 pub use caller::{
     ApiKey, AssetReference, Attempts, Bytes, Concurrency, Confidence, Count, Detail, ExpectedScore,
     Fraction, ImageData, Level, Model, Nesting, OptionName, Probability, QuestionName,
-    RequestTimeout, Structure, Text, Tokens, UserAgent, Wait,
+    RequestTimeout, Tokens, UserAgent, Wait,
 };
 pub use client::Client;
 pub use error::JevError;
 pub use estimate::Context;
 pub use pacing::Refusal;
 pub use question::{
-    Asset, Assets, BoxQuestion, ChoiceQuestion, ContextLength, Entry, ImageFormat, NoulCriteria,
-    NoulQuestion, Question, Questions, Request, ScoreQuestion, State,
+    Asset, Assets, BoxQuestion, ChoiceQuestion, ContextLength, Criterion, ImageFormat,
+    Instructions, NoulCriteria, NoulQuestion, Question, Questions, Request, ScoreQuestion, State,
 };
 pub use wire::{Endpoint, SYSTEM_ONE_ENDPOINT};
