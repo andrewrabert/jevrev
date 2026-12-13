@@ -36,6 +36,7 @@ impl Token {
         Ok(Token(text.to_string()))
     }
 
+    #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }

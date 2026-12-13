@@ -115,7 +115,7 @@ fn http_client() -> Result<DynHttpClient, Error> {
     Ok(DynHttpClient::new(rig_reqwest::ReqwestClient::from(http)))
 }
 
-/// The ChatGPT authenticator over the sign-in kept in `dir`; it signs in afresh only when
+/// The `ChatGPT` authenticator over the sign-in kept in `dir`; it signs in afresh only when
 /// `interactive`, showing the device code on stderr.
 fn chatgpt_authenticator(dir: &Path, interactive: bool) -> Authenticator {
     let handler = if interactive {
@@ -137,7 +137,7 @@ fn chatgpt_authenticator(dir: &Path, interactive: bool) -> Authenticator {
     .with_app_name(crate::APP_NAME)
 }
 
-/// Signs in to ChatGPT in the browser, or with a device code when `device_code` is set or no
+/// Signs in to `ChatGPT` in the browser, or with a device code when `device_code` is set or no
 /// browser opens.
 pub async fn chatgpt_login(credentials: &Credentials, device_code: bool) -> Result<(), Error> {
     let http = http_client()?;
@@ -167,7 +167,7 @@ pub async fn chatgpt_login(credentials: &Credentials, device_code: bool) -> Resu
     Ok(())
 }
 
-/// Signs out of ChatGPT: revokes the sign-in kept in `credentials` and deletes it. Returns
+/// Signs out of `ChatGPT`: revokes the sign-in kept in `credentials` and deletes it. Returns
 /// false when there was no sign-in.
 pub async fn chatgpt_logout(credentials: &Credentials) -> Result<bool, Error> {
     let http = http_client()?;
@@ -186,15 +186,14 @@ pub async fn chatgpt_logout(credentials: &Credentials) -> Result<bool, Error> {
     }
 }
 
-/// The variables rig reads ChatGPT's access token from, used instead of the sign-in.
+/// The variables rig reads `ChatGPT`'s access token from, used instead of the sign-in.
+#[must_use]
 pub fn chatgpt_token_variables() -> Vec<&'static str> {
-    ProviderId::resolve(chatgpt::PROVIDER_NAME)
-        .map(|provider| provider.api_key_envs())
-        .unwrap_or_default()
+    ProviderId::resolve(chatgpt::PROVIDER_NAME).map_or_default(|provider| provider.api_key_envs())
 }
 
-/// Connects ChatGPT models through the saved sign-in; rig asks for it only when
-/// CHATGPT_ACCESS_TOKEN is unset.
+/// Connects `ChatGPT` models through the saved sign-in; rig asks for it only when
+/// `CHATGPT_ACCESS_TOKEN` is unset.
 struct ChatgptSignIn {
     credentials: Credentials,
 }
@@ -210,9 +209,8 @@ impl SignIn for ChatgptSignIn {
         {
             return None;
         }
-        let http = match transport.shared() {
-            Some(http) => http,
-            None => return Some(Err(ConnectError::NoHttpClient)),
+        let Some(http) = transport.shared() else {
+            return Some(Err(ConnectError::NoHttpClient));
         };
         let auth = chatgpt_authenticator(self.credentials.dir(), false);
         Some(SignedInModel::new(spec.clone(), auth, http).map(ErasedHandler::new))
@@ -260,6 +258,7 @@ impl Agent {
     }
 
     /// This agent, retrying failed model calls under `retry`.
+    #[must_use]
     pub fn with_retry(self, retry: RetryPolicy) -> Agent {
         Agent { retry, ..self }
     }
@@ -442,7 +441,7 @@ fn connect_error(reference: &ModelReference, error: ConnectError) -> Error {
                 tried.join(" or ")
             )
         }
-        error => anyhow!("verify: {}: {error}", reference),
+        error => anyhow!("verify: {reference}: {error}"),
     }
 }
 

@@ -150,9 +150,9 @@ fn yaml_files(directory: &Path) -> Result<Vec<PathBuf>, Error> {
     {
         let entry = entry?;
         let is_yaml = entry
-            .file_name()
-            .to_str()
-            .is_some_and(|n| n.ends_with(".yaml"));
+            .path()
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("yaml"));
         if entry.depth() > 0 && is_yaml {
             found.push(entry.into_path());
         }
@@ -474,7 +474,7 @@ fn states_of(
 pub struct Selection<'s, S: Source> {
     source: &'s S,
     rule_sets: BTreeMap<PathBuf, RuleSet>,
-    selection: BTreeMap<File, NonEmpty<PathBuf>>,
+    files: BTreeMap<File, NonEmpty<PathBuf>>,
     not_text: Vec<SourcePath>,
 }
 
@@ -496,7 +496,7 @@ impl<'s, S: Source> Selection<'s, S> {
             Spec::from_lines(scope.exclude.iter().map(String::as_str)).context("--exclude")?;
         let sets = sets_in(set_conditions(rule_sets)?, source)?;
         let rule_sets = rule_sets.iter().cloned().collect();
-        let mut selection = BTreeMap::new();
+        let mut files = BTreeMap::new();
         let mut not_text = Vec::new();
         let detector = languages::Detector::default();
         for path in candidates {
@@ -522,28 +522,30 @@ impl<'s, S: Source> Selection<'s, S> {
                 .map(|set| set.path.clone())
                 .collect();
             if let Some(selecting) = NonEmpty::from_vec(selecting) {
-                selection.insert(file, selecting);
+                files.insert(file, selecting);
             }
         }
         Ok(Selection {
             source,
             rule_sets,
-            selection,
+            files,
             not_text,
         })
     }
 
     /// The source the files are selected from.
+    #[must_use]
     pub fn source(&self) -> &'s S {
         self.source
     }
 
     /// Each selected file and the rule sets that select it.
     pub fn files(&self) -> impl Iterator<Item = (&SourcePath, &NonEmpty<PathBuf>)> {
-        self.selection.iter().map(|(file, sets)| (&file.path, sets))
+        self.files.iter().map(|(file, sets)| (&file.path, sets))
     }
 
     /// The files the scope admits that are not UTF-8 text.
+    #[must_use]
     pub fn not_text(&self) -> &[SourcePath] {
         &self.not_text
     }
@@ -608,7 +610,7 @@ pub async fn scan<S: Source>(
             .collect(),
     };
     let mut states = Vec::new();
-    for (file, sets) in &run.selection {
+    for (file, sets) in &run.files {
         let text = run
             .source
             .read_text(&file.path)
@@ -681,10 +683,12 @@ impl Concurrency {
             .ok_or_else(|| anyhow::anyhow!("invalid value: {value:?}"))
     }
 
+    #[must_use]
     pub fn get(self) -> usize {
         self.0.get()
     }
 
+    #[must_use]
     pub fn non_zero(self) -> NonZeroUsize {
         self.0
     }

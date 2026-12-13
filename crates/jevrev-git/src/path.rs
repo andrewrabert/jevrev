@@ -49,6 +49,7 @@ impl RepoPath {
         Ok(RepoPath(names.join("/")))
     }
 
+    #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }

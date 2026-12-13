@@ -1,7 +1,7 @@
 //! jevrev-typesafe: the jev System One API.
 //!
 //! Build a [Request] from checked domain values, send it with a [Client], and get back a
-//! typed [Response] or a typed [JevError]. The client sizes every request before sending,
+//! typed [Response] or a typed [`JevError`]. The client sizes every request before sending,
 //! paces requests by concurrency and refusals, and retries refused requests.
 //!
 //! Raw input enters only through the caller edge (module caller) and leaves only through

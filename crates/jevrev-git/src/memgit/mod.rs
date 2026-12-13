@@ -13,6 +13,7 @@ pub(crate) use pack::pack;
 pub struct Pack(Arc<[u8]>);
 
 impl Pack {
+    #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
         &self.0
     }

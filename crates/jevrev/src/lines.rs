@@ -21,6 +21,7 @@ impl LineRange {
         Ok(LineRange { start, end })
     }
 
+    #[must_use]
     pub fn line(line: NonZeroUsize) -> LineRange {
         LineRange {
             start: line,
@@ -39,10 +40,12 @@ impl LineRange {
         )
     }
 
+    #[must_use]
     pub fn start(&self) -> NonZeroUsize {
         self.start
     }
 
+    #[must_use]
     pub fn end(&self) -> NonZeroUsize {
         self.end
     }
@@ -51,6 +54,7 @@ impl LineRange {
         (self.start.get()..=self.end.get()).filter_map(NonZeroUsize::new)
     }
 
+    #[must_use]
     pub fn through(&self, other: &LineRange) -> LineRange {
         LineRange {
             start: self.start,
@@ -58,10 +62,12 @@ impl LineRange {
         }
     }
 
+    #[must_use]
     pub fn intersection(&self, other: &LineRange) -> Option<LineRange> {
         LineRange::new(self.start.max(other.start), self.end.min(other.end)).ok()
     }
 
+    #[must_use]
     pub fn before(&self, line: NonZeroUsize) -> Option<LineRange> {
         let last = NonZeroUsize::new(line.get() - 1)?;
         LineRange::new(self.start, self.end.min(last)).ok()

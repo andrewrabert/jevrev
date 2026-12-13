@@ -48,7 +48,7 @@ impl Client {
             let in_flight = self.wire.in_flight().await;
             self.pacing.start().await;
             let timeout = self.pacing.timeout(self.timeout);
-            let retried = match self.wire.send(in_flight, &sized, timeout).await {
+            let failure = match self.wire.send(in_flight, &sized, timeout).await {
                 Ok(response) => {
                     self.pacing.answered();
                     return Ok(response);
@@ -71,7 +71,7 @@ impl Client {
             };
             if retries >= RETRY_COUNT {
                 let attempts = retries.attempts();
-                return Err(match retried {
+                return Err(match failure {
                     Retried::Refused(refusal) => {
                         JevError::RateLimitedAttempts { refusal, attempts }
                     }

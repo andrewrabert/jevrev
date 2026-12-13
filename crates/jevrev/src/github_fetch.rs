@@ -32,10 +32,12 @@ pub async fn fetch(
     .with_context(|| format!("fetching {name}"))
 }
 
+#[must_use]
 pub fn object_id(sha: &CommitSha) -> GitObjectId {
     GitObjectId::parse(sha).expect("a CommitSha is 40 lowercase hex digits")
 }
 
+#[must_use]
 pub fn git_ref(rev: &GitRevision) -> Ref {
     Ref::try_new(rev.to_string()).expect("a GitRevision is a valid Ref")
 }

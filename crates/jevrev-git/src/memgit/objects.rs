@@ -21,12 +21,12 @@ impl std::fmt::Debug for Objects {
         f.debug_struct("Objects")
             .field("bytes", &self.pack.as_bytes().len())
             .field("objects", &self.index.num_objects())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
 fn entry_bytes(range: pack::data::EntryRange, pack: &Arc<[u8]>) -> Option<&[u8]> {
-    pack.get(range.start as usize..range.end as usize)
+    pack.get(usize::try_from(range.start).ok()?..usize::try_from(range.end).ok()?)
 }
 
 impl Objects {
@@ -86,7 +86,10 @@ impl gix::objs::Find for Objects {
             return Ok(None);
         };
         let entry = self.data.entry(self.index.pack_offset_at_index(idx))?;
-        let mut inflate = self.inflate.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inflate = self
+            .inflate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let decoded = self.data.decode_entry(
             entry,
             buffer,

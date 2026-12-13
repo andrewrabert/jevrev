@@ -35,7 +35,7 @@ impl Source for Disk {
                     .standard_filters(*ignore == IgnoreFiles::Apply)
                     .hidden(false)
                     .follow_links(false)
-                    .sort_by_file_name(|a, b| a.cmp(b))
+                    .sort_by_file_name(std::cmp::Ord::cmp)
                     .build()
                     .filter_map(move |entry| {
                         let entry = match entry {

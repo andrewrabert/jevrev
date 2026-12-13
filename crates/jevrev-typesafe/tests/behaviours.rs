@@ -115,7 +115,7 @@ async fn a_refusal_while_spacing_widens_the_gap_up_to_the_widest_resume_gap() {
         if index < 8 {
             Reply::status(429).header("retry-after-ms", "1000")
         } else {
-            Reply::answer().after(Duration::from_millis(100_000))
+            Reply::answer().after(Duration::from_secs(100))
         }
     })
     .await;
@@ -127,8 +127,14 @@ async fn a_refusal_while_spacing_widens_the_gap_up_to_the_widest_resume_gap() {
     let times = server.arrival_times();
     assert_eq!(times[..8], [Duration::from_millis(0); 8]);
     assert_eq!(times[8], Duration::from_millis(1_000));
-    assert_eq!(times[9] - times[8], Duration::from_millis(5_000));
-    assert_eq!(times[10] - times[9], Duration::from_millis(5_000));
+    assert_eq!(
+        times[9].checked_sub(times[8]).unwrap(),
+        Duration::from_millis(5_000)
+    );
+    assert_eq!(
+        times[10].checked_sub(times[9]).unwrap(),
+        Duration::from_millis(5_000)
+    );
 }
 
 // Behaviour 6
@@ -153,7 +159,7 @@ async fn successes_while_spacing_narrow_the_gap_until_requests_start_without_one
     let times = server.arrival_times();
     let gaps: Vec<Duration> = times[1..]
         .windows(2)
-        .map(|pair| pair[1] - pair[0])
+        .map(|pair| pair[1].checked_sub(pair[0]).unwrap())
         .collect();
     assert_eq!(gaps[0], Duration::from_millis(100), "gaps {gaps:?}");
     let spaced: Vec<Duration> = gaps
@@ -167,7 +173,9 @@ async fn successes_while_spacing_narrow_the_gap_until_requests_start_without_one
     );
     assert!(spaced.len() < gaps.len(), "spacing never stopped: {gaps:?}");
     assert!(
-        gaps[spaced.len()..].iter().all(|gap| gap.is_zero()),
+        gaps[spaced.len()..]
+            .iter()
+            .all(std::time::Duration::is_zero),
         "gaps {gaps:?}"
     );
 }

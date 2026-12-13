@@ -7,6 +7,18 @@ default-members = ["crates/jevrev"]
 version = "0.1.0-dev"
 edition = "2024"
 
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+format_push_string = "allow"
+unnecessary_debug_formatting = "allow"
+default_trait_access = "allow"
+iter_without_into_iter = "allow"
+missing_panics_doc = "allow"
+unused_async_trait_impl = "allow"
+cast_precision_loss = "allow"
+missing_errors_doc = "allow"
+too_many_lines = "allow"
+
 [workspace.dependencies]
 anstream = { version = "1", default-features = false, features = ["auto"] }
 anstyle = "1"

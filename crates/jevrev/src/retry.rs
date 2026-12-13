@@ -47,6 +47,7 @@ impl Default for RetryPolicy {
 impl RetryPolicy {
     /// What to do about `report`, the failure of a call already retried `retries` times in a
     /// row, at `now`.
+    #[must_use]
     pub fn verdict(&self, report: &ErrorReport, retries: u32, now: SystemTime) -> Verdict {
         if report.is_context_overflow()
             || !report.is_retryable()
@@ -59,6 +60,7 @@ impl RetryPolicy {
 
     /// What to do about a failure worth retrying, of a call already retried `retries` times in
     /// a row, whose server asked to wait `asked`.
+    #[must_use]
     pub fn retry(&self, retries: u32, asked: Option<Duration>) -> Verdict {
         if retries >= self.max_retries {
             return Verdict::GaveUp(format!("it failed {} times in a row", retries + 1));

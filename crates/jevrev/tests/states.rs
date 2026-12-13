@@ -91,7 +91,7 @@ fn side(start: usize, length: usize) -> Option<LineRange> {
 
 fn diff_of(value: &serde_json::Value) -> Diff {
     let text = |v: &serde_json::Value| v.as_str().unwrap().to_string();
-    let number = |v: &serde_json::Value| v.as_u64().unwrap() as usize;
+    let number = |v: &serde_json::Value| usize::try_from(v.as_u64().unwrap()).unwrap();
     Diff {
         files: value
             .as_array()

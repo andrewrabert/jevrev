@@ -64,10 +64,12 @@ impl GithubHost {
         })
     }
 
+    #[must_use]
     pub fn as_str(&self) -> &str {
         &self.text
     }
 
+    #[must_use]
     pub fn url(&self) -> &url::Url {
         &self.url
     }
@@ -154,10 +156,12 @@ impl GithubRepoName {
         })
     }
 
+    #[must_use]
     pub fn org(&self) -> &GithubOrg {
         &self.org
     }
 
+    #[must_use]
     pub fn name(&self) -> &GithubName {
         &self.name
     }
@@ -190,14 +194,17 @@ pub struct GithubRepo {
 }
 
 impl GithubRepo {
+    #[must_use]
     pub fn new(host: GithubHost, name: GithubRepoName) -> GithubRepo {
         GithubRepo { host, name }
     }
 
+    #[must_use]
     pub fn host(&self) -> &GithubHost {
         &self.host
     }
 
+    #[must_use]
     pub fn name(&self) -> &GithubRepoName {
         &self.name
     }

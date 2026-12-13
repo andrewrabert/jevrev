@@ -16,7 +16,7 @@ use crate::Error;
 use crate::files::{ReadTextError, Source};
 use crate::session::{JudgeError, Judgment, Session, Verdict};
 
-/// The byte limit on a whole-file read_source and on grep_source's total output.
+/// The byte limit on a whole-file `read_source` and on `grep_source`'s total output.
 pub(crate) const MAX_BYTES: usize = 256 * 1024;
 
 /// The scanned source: each file's text, or none for a file that is not UTF-8 text, by its
@@ -227,7 +227,7 @@ pub struct GrepArgs {
     path: Option<String>,
     /// Search only files whose paths match this glob, such as "*.rs"
     glob: Option<String>,
-    /// What to return [default: files_with_matches]
+    /// What to return [default: `files_with_matches`]
     output_mode: Option<OutputMode>,
     /// Match case-insensitively
     #[serde(rename = "-i", default)]
@@ -387,7 +387,7 @@ fn grep(tree: &Tree, args: &GrepArgs) -> Result<String, ToolExecutionError> {
     })
 }
 
-/// `text`, cut to MAX_BYTES at a line's end, with a note when it is cut.
+/// `text`, cut to `MAX_BYTES` at a line's end, with a note when it is cut.
 fn capped(text: String) -> String {
     if text.len() <= MAX_BYTES {
         return text;
@@ -726,6 +726,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_file_that_cannot_be_read_fails_the_tree() {
+        use std::os::unix::fs::PermissionsExt as _;
         let directory = tempfile::tempdir().unwrap();
         std::fs::write(directory.path().join("a.txt"), "a\n").unwrap();
         let disk = crate::disk::Disk::Directory {
@@ -733,7 +734,6 @@ mod tests {
             ignore: crate::disk::IgnoreFiles::Off,
         };
         assert!(Tree::read(&disk).await.is_ok());
-        use std::os::unix::fs::PermissionsExt as _;
         let unreadable = std::fs::Permissions::from_mode(0o000);
         std::fs::set_permissions(directory.path().join("a.txt"), unreadable).unwrap();
         assert!(Tree::read(&disk).await.is_err());

@@ -28,16 +28,19 @@ impl ChoiceAnswer {
     }
 
     /// The option with the highest probability.
+    #[must_use]
     pub fn choice(&self) -> &OptionName {
         &self.choice
     }
 
     /// Confidence in the chosen option.
+    #[must_use]
     pub fn confidence(&self) -> Confidence {
         self.confidence
     }
 
     /// The probability of each option.
+    #[must_use]
     pub fn probabilities(&self) -> &[(OptionName, Probability)] {
         &self.probabilities
     }
@@ -66,16 +69,19 @@ impl ScoreAnswer {
     }
 
     /// The expected score.
+    #[must_use]
     pub fn score(&self) -> ExpectedScore {
         self.score
     }
 
     /// Confidence in the score.
+    #[must_use]
     pub fn confidence(&self) -> Confidence {
         self.confidence
     }
 
     /// The probability of each level.
+    #[must_use]
     pub fn probabilities(&self) -> &[(Level, Probability)] {
         &self.probabilities
     }
@@ -119,26 +125,31 @@ impl BoxAnswer {
     }
 
     /// The top edge, as a fraction of the image height from the top.
+    #[must_use]
     pub fn top(&self) -> Fraction {
         self.top
     }
 
     /// The bottom edge, as a fraction of the image height from the top.
+    #[must_use]
     pub fn bottom(&self) -> Fraction {
         self.bottom
     }
 
     /// The left edge, as a fraction of the image width from the left.
+    #[must_use]
     pub fn left(&self) -> Fraction {
         self.left
     }
 
     /// The right edge, as a fraction of the image width from the left.
+    #[must_use]
     pub fn right(&self) -> Fraction {
         self.right
     }
 
     /// The confidence, when given.
+    #[must_use]
     pub fn confidence(&self) -> BoxConfidence {
         self.confidence
     }
@@ -170,6 +181,7 @@ impl Answers {
     }
 
     /// The answer to the named question; none only for a name that was not asked.
+    #[must_use]
     pub fn get(&self, name: &QuestionName) -> Option<&Answer> {
         self.answers
             .iter()
@@ -200,10 +212,12 @@ impl Usage {
     }
 
     /// The billable input tokens jev charged.
+    #[must_use]
     pub fn input_tokens(&self) -> Tokens {
         self.input_tokens
     }
 
+    #[must_use]
     pub fn output_tokens(&self) -> Tokens {
         self.output_tokens
     }
@@ -228,14 +242,17 @@ impl Response {
     }
 
     /// The versioned model that answered.
+    #[must_use]
     pub fn model(&self) -> &Model {
         &self.model
     }
 
+    #[must_use]
     pub fn answers(&self) -> &Answers {
         &self.answers
     }
 
+    #[must_use]
     pub fn usage(&self) -> Usage {
         self.usage
     }

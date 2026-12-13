@@ -15,6 +15,7 @@ pub enum Line {
 }
 
 impl Line {
+    #[must_use]
     pub fn prefix(&self) -> char {
         match self {
             Line::Unchanged(_) => ' ',
@@ -23,6 +24,7 @@ impl Line {
         }
     }
 
+    #[must_use]
     pub fn render(&self) -> String {
         let (Line::Unchanged(text) | Line::Added(text) | Line::Removed(text)) = self;
         format!("{}{}", self.prefix(), String::from_utf8_lossy(text))
@@ -68,6 +70,7 @@ pub struct FileDiff {
 }
 
 impl FileDiff {
+    #[must_use]
     pub fn added(path: &SourcePath, text: &str) -> Option<FileDiff> {
         let lines = text
             .lines()

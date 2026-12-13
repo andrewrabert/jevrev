@@ -19,6 +19,7 @@ pub struct Criteria {
     pub when_false: String,
 }
 
+#[must_use]
 pub fn question_name(position: usize) -> String {
     format!("q{position}")
 }

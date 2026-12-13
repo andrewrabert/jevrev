@@ -11,10 +11,12 @@ use crate::source_path::SourcePath;
 pub struct Pattern(String);
 
 impl Pattern {
+    #[must_use]
     pub fn new(text: &str) -> Pattern {
         Pattern(text.into())
     }
 
+    #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -56,6 +58,7 @@ impl Spec {
         }
     }
 
+    #[must_use]
     pub fn check(&self, path: &SourcePath) -> Check {
         let path = Path::new(path.to_str());
         let above_included = path

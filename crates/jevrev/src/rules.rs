@@ -107,6 +107,7 @@ struct RawRuleSet {
 
 impl When {
     /// The keys a selector is read with.
+    #[must_use]
     pub fn schema() -> schemars::Schema {
         schemars::schema_for!(RawWhen)
     }
@@ -114,6 +115,7 @@ impl When {
 
 impl Rule {
     /// The keys a rule is read with.
+    #[must_use]
     pub fn schema() -> schemars::Schema {
         schemars::schema_for!(Rule)
     }
@@ -121,6 +123,7 @@ impl Rule {
 
 impl RuleSet {
     /// The keys a rule set file is read with.
+    #[must_use]
     pub fn schema() -> schemars::Schema {
         schemars::schema_for!(RawRuleSet)
     }

@@ -131,6 +131,7 @@ impl Model {
         Ok(Model(value.to_string()))
     }
 
+    #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -227,7 +228,7 @@ impl Question {
 impl Client {
     /// A client sending at most `concurrency` requests at once, each within `timeout`.
     pub fn new(
-        api_key: ApiKey,
+        api_key: &ApiKey,
         base_url: &BaseUrl,
         model: Model,
         timeout: Timeout,
@@ -460,7 +461,7 @@ mod tests {
     fn client_over(jev: &BaseUrl, caches: Vec<Cache>) -> Client {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         Client::new(
-            ApiKey::try_new("key").unwrap(),
+            &ApiKey::try_new("key").unwrap(),
             jev,
             Model::try_new("fartburger").unwrap(),
             Timeout::default(),
@@ -951,7 +952,10 @@ mod tests {
         );
         client.finish().unwrap();
         drop(client);
-        assert!(entries(dir.path()).is_empty());
+        assert_eq!(
+            entries(dir.path()),
+            [] as [(std::vec::Vec<u8>, std::vec::Vec<u8>); 0]
+        );
     }
 
     #[tokio::test]
@@ -969,7 +973,10 @@ mod tests {
         );
         client.finish().unwrap();
         drop(client);
-        assert!(entries(dir.path()).is_empty());
+        assert_eq!(
+            entries(dir.path()),
+            [] as [(std::vec::Vec<u8>, std::vec::Vec<u8>); 0]
+        );
     }
 
     #[tokio::test]

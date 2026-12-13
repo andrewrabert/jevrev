@@ -11,6 +11,7 @@ impl<T> NonEmpty<T> {
         NonEmpty { first, rest }
     }
 
+    #[must_use]
     pub fn from_vec(mut items: Vec<T>) -> Option<NonEmpty<T>> {
         if items.is_empty() {
             return None;
