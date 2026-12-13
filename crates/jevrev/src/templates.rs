@@ -1,7 +1,7 @@
 use crate::session::Finding;
 
 /// The review's template: its front matter, then its confirmed findings by rule, each as
-/// FILE:LINES and the reason of its verdict.
+/// <FILE:LINES> and the reason of its verdict.
 const REVIEW: &str = r#"---
 {{ model.front_matter }}
 ---
@@ -49,6 +49,7 @@ pub struct ReportRule<'f> {
     pub findings: Vec<&'f Finding>,
 }
 
+#[must_use]
 pub fn by_rule<'f>(findings: &[&'f Finding]) -> Vec<ReportRule<'f>> {
     let mut sorted = findings.to_vec();
     sorted.sort_by(|a, b| {

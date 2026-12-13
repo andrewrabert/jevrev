@@ -21,10 +21,12 @@ impl LineRange {
         }
     }
 
+    #[must_use]
     pub fn start(&self) -> NonZeroUsize {
         self.start
     }
 
+    #[must_use]
     pub fn end(&self) -> NonZeroUsize {
         self.end
     }

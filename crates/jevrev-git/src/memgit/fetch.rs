@@ -59,6 +59,7 @@ impl Remote {
         })
     }
 
+    #[must_use]
     pub fn with_password(mut self, username: &str, password: &str) -> Remote {
         let (username, password) = (username.to_string(), password.to_string());
         self.authenticate = Box::new(move |action| match action {

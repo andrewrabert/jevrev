@@ -44,6 +44,7 @@ pub struct Finding {
 }
 
 impl Finding {
+    #[must_use]
     pub fn verdict(&self) -> Option<Verdict> {
         self.judgment.as_ref().map(|j| j.verdict)
     }
@@ -82,6 +83,7 @@ pub enum Source {
 
 impl Source {
     /// The source's name in a scan's summary.
+    #[must_use]
     pub fn name(&self) -> String {
         match self {
             Source::GithubRepo { repo, .. } => format!("{}/{}", repo.host(), repo.name()),
@@ -121,6 +123,7 @@ pub struct Review {
 }
 
 impl Review {
+    #[must_use]
     pub fn confirmed(&self) -> Vec<&Finding> {
         self.findings
             .iter()
@@ -129,6 +132,7 @@ impl Review {
     }
 
     /// The findings no verdict rejects: the confirmed ones and those without a verdict.
+    #[must_use]
     pub fn unrejected(&self) -> Vec<&Finding> {
         self.findings
             .iter()
@@ -136,6 +140,7 @@ impl Review {
             .collect()
     }
 
+    #[must_use]
     pub fn count(&self, verdict: Verdict) -> usize {
         self.findings
             .iter()
@@ -143,6 +148,7 @@ impl Review {
             .count()
     }
 
+    #[must_use]
     pub fn pending(&self) -> usize {
         self.findings
             .iter()
@@ -156,6 +162,7 @@ impl Review {
 pub struct SessionId(uuid::Uuid);
 
 impl SessionId {
+    #[must_use]
     pub fn random() -> SessionId {
         SessionId(uuid::Uuid::new_v4())
     }
@@ -308,6 +315,7 @@ pub enum Resolved {
 }
 
 impl Resolved {
+    #[must_use]
     pub fn source(&self) -> Source {
         match self {
             Resolved::Disk { path } => Source::LocalDir { path: path.clone() },
@@ -399,6 +407,7 @@ pub struct Listed {
 }
 
 impl Sessions {
+    #[must_use]
     pub fn new(dir: PathBuf) -> Sessions {
         Sessions { dir }
     }
@@ -413,6 +422,7 @@ impl Sessions {
         ))
     }
 
+    #[must_use]
     pub fn dir(&self) -> &Path {
         &self.dir
     }
@@ -507,10 +517,12 @@ impl Session {
         })
     }
 
+    #[must_use]
     pub fn id(&self) -> SessionId {
         self.id
     }
 
+    #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
     }

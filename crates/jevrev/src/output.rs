@@ -1,3 +1,5 @@
+use std::num::NonZeroUsize;
+
 use anstyle::{AnsiColor, Color, Effects, Style};
 
 use crate::decision::api::Probability;
@@ -57,6 +59,7 @@ pub fn findings_listing<'f>(findings: impl IntoIterator<Item = &'f Finding>) -> 
     out
 }
 
+#[must_use]
 pub fn review_json(review: &Review) -> String {
     serde_json::to_string(review).expect("a review serializes")
 }
@@ -67,16 +70,12 @@ struct FrontMatter<'r> {
     findings: usize,
     confirmed: usize,
     rejected: usize,
-    #[serde(skip_serializing_if = "is_zero")]
-    pending: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pending: Option<NonZeroUsize>,
     #[serde(skip_serializing_if = "<[String]>::is_empty")]
     include: &'r [String],
     #[serde(skip_serializing_if = "<[String]>::is_empty")]
     exclude: &'r [String],
-}
-
-fn is_zero(count: &usize) -> bool {
-    *count == 0
 }
 
 fn front_matter(review: &Review) -> String {
@@ -85,7 +84,7 @@ fn front_matter(review: &Review) -> String {
         findings: review.findings.len(),
         confirmed: review.count(Verdict::Confirmed),
         rejected: review.count(Verdict::Rejected),
-        pending: review.pending(),
+        pending: NonZeroUsize::new(review.pending()),
         include: &review.include,
         exclude: &review.exclude,
     };

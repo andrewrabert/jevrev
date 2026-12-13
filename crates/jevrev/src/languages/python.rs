@@ -54,8 +54,7 @@ fn collect(nodes: &[Node<'_>], found: &mut Vec<Unit>) {
             Some(Kind::ClassDefinition) => {
                 let methods: Vec<Node<'_>> = definition
                     .child_by_field_name(Field::Body.as_ref())
-                    .map(named_children)
-                    .unwrap_or_default()
+                    .map_or_default(named_children)
                     .into_iter()
                     .filter(|child| {
                         kind_of(definition_of(*child)) == Some(Kind::FunctionDefinition)

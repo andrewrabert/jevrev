@@ -27,7 +27,7 @@ fn write(root: &Path, path: &str, text: &str) {
 }
 
 fn names(paths: &[RepoPath]) -> Vec<String> {
-    paths.iter().map(|path| path.to_string()).collect()
+    paths.iter().map(std::string::ToString::to_string).collect()
 }
 
 #[test]

@@ -59,6 +59,7 @@ impl SourcePath {
         Ok(SourcePath(built))
     }
 
+    #[must_use]
     pub fn file_name(&self) -> &str {
         self.0
             .file_name()
@@ -66,16 +67,19 @@ impl SourcePath {
             .expect("a source path ends in a UTF-8 name")
     }
 
+    #[must_use]
     pub fn extension(&self) -> Option<&str> {
         self.0
             .extension()
             .map(|e| e.to_str().expect("a source path is UTF-8"))
     }
 
+    #[must_use]
     pub fn to_str(&self) -> &str {
         self.0.to_str().expect("a source path is UTF-8")
     }
 
+    #[must_use]
     pub fn on_disk(&self, root: &Path) -> PathBuf {
         root.join(&self.0)
     }

@@ -19,3 +19,6 @@ url.workspace = true
 rustls.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["io-util"] }
+
+[lints]
+workspace = true

@@ -119,7 +119,7 @@ impl GitRepo {
                 .merge_base(base, head)
                 .ok()
                 .flatten()
-                .map(|id| id.detach())
+                .map(gix::Id::detach)
                 .ok_or_else(|| Error::NoMergeBase {
                     base: spec.base.clone(),
                     head: spec.head.clone(),

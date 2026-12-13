@@ -1,4 +1,4 @@
-//! The ChatGPT sign-in of `jevrev auth`, in `DIR/chatgpt.json`, readable by the owner alone.
+//! The `ChatGPT` sign-in of `jevrev auth`, in `DIR/chatgpt.json`, readable by the owner alone.
 
 use std::path::{Path, PathBuf};
 
@@ -15,6 +15,7 @@ pub struct Credentials {
 }
 
 impl Credentials {
+    #[must_use]
     pub fn new(dir: PathBuf) -> Credentials {
         Credentials { dir }
     }
@@ -32,12 +33,14 @@ impl Credentials {
         ))
     }
 
-    /// The directory the ChatGPT sign-in is kept in.
+    /// The directory the `ChatGPT` sign-in is kept in.
+    #[must_use]
     pub fn dir(&self) -> &Path {
         &self.dir
     }
 
-    /// The file the ChatGPT sign-in is kept in.
+    /// The file the `ChatGPT` sign-in is kept in.
+    #[must_use]
     pub fn chatgpt_file(&self) -> PathBuf {
         FileTokenStore::new(&self.dir).path(chatgpt::PROVIDER_NAME)
     }

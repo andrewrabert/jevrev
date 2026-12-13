@@ -31,6 +31,7 @@ pub enum Extent {
 }
 
 impl StateKind {
+    #[must_use]
     pub fn extent(self) -> Extent {
         match self {
             StateKind::Hunk | StateKind::Language => Extent::Lines,
@@ -62,6 +63,7 @@ pub struct State {
 }
 
 impl State {
+    #[must_use]
     pub fn kind(&self) -> StateKind {
         match self.body {
             Body::File { .. } => StateKind::File,
@@ -79,6 +81,7 @@ impl State {
         }
     }
 
+    #[must_use]
     pub fn render(&self) -> String {
         let mut lines = vec![
             format!("diff --git a/{0} b/{0}", self.file),

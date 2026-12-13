@@ -107,7 +107,7 @@ async fn a_longest_question_at_the_refusal_share_of_the_per_question_limit_retur
             limit: Tokens::new(32_000),
         }
     );
-    assert!(server.arrival_times().is_empty());
+    assert_eq!(server.arrival_times(), [] as [std::time::Duration; 0]);
 }
 
 // Behaviour 15
@@ -136,5 +136,5 @@ async fn all_questions_at_the_refusal_share_of_the_per_request_limit_return_too_
             limit: Tokens::new(64_000),
         }
     );
-    assert!(server.arrival_times().is_empty());
+    assert_eq!(server.arrival_times(), [] as [std::time::Duration; 0]);
 }

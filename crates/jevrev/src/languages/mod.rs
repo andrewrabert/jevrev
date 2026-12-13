@@ -157,6 +157,7 @@ pub struct Detection {
     pub first_lines: &'static [&'static str],
 }
 
+#[must_use]
 pub fn detection(language: Language) -> Detection {
     match language {
         Language::Rust => Detection {
@@ -211,6 +212,7 @@ impl Default for Detector {
 
 impl Detector {
     /// The languages a file is in, by its path and first line.
+    #[must_use]
     pub fn detect(&self, path: &SourcePath, source: &str) -> BTreeSet<Language> {
         let first = source.lines().next().unwrap_or_default();
         self.0
@@ -227,6 +229,7 @@ impl Detector {
     }
 }
 
+#[must_use]
 pub fn ranges(language: Language, source: &[u8]) -> Syntax<Vec<LineRange>> {
     let lines = lines(source);
     let units = match language {
@@ -238,6 +241,7 @@ pub fn ranges(language: Language, source: &[u8]) -> Syntax<Vec<LineRange>> {
     units.map(|units| tile(units, &lines))
 }
 
+#[must_use]
 pub fn test_marker(language: Language) -> TestMarker {
     match language {
         Language::Rust => TestMarker::Line("#[cfg(test)]"),
@@ -263,7 +267,7 @@ pub(crate) mod tree {
         }
     }
 
-    pub fn named_children<'tree>(node: Node<'tree>) -> Vec<Node<'tree>> {
+    pub fn named_children(node: Node<'_>) -> Vec<Node<'_>> {
         let mut cursor = node.walk();
         node.named_children(&mut cursor).collect()
     }
@@ -284,7 +288,7 @@ pub(crate) mod tree {
                 break;
             }
             let below = found.first().copied().unwrap_or(node);
-            if row(below) as i64 - end_row(current) as i64 > 1 {
+            if row(below) > end_row(current) + 1 {
                 break;
             }
             found.insert(0, current);

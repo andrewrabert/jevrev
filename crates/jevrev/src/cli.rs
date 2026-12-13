@@ -331,7 +331,7 @@ enum Topic {
     Sessions,
     /// Every environment variable, the env file, and which of flag, variable and file wins
     Environment,
-    /// The agent that gives each finding a verdict: agent models, their keys, and ChatGPT sign-in
+    /// The agent that gives each finding a verdict: agent models, their keys, and `ChatGPT` sign-in
     Agent,
 }
 
@@ -353,10 +353,7 @@ impl Topic {
             let value = topic
                 .to_possible_value()
                 .expect("no topic is skipped as a value");
-            let about = value
-                .get_help()
-                .map(ToString::to_string)
-                .unwrap_or_default();
+            let about = value.get_help().map_or_default(ToString::to_string);
             out.push_str(&format!("  {:<26}  {about}\n", topic.to_string()));
         }
         out
@@ -959,7 +956,7 @@ enum Command {
         #[arg(long, value_enum, default_value_t = Format::Text, hide_default_value = true)]
         format: Format,
     },
-    /// Manage the ChatGPT sign-in, kept in jevrev's directory of the user's configuration directory, such as ~/.config/jevrev/auth
+    /// Manage the `ChatGPT` sign-in, kept in jevrev's directory of the user's configuration directory, such as ~/.config/jevrev/auth
     #[command(name = AUTH, after_help = auth_help())]
     Auth {
         #[command(subcommand)]
@@ -976,15 +973,15 @@ enum Command {
 
 #[derive(Debug, clap::Subcommand)]
 enum AuthAction {
-    /// Sign in to ChatGPT, in the browser when one can be opened here, else with a device code; the sign-in is refreshed as it is used
+    /// Sign in to `ChatGPT`, in the browser when one can be opened here, else with a device code; the sign-in is refreshed as it is used
     Login {
         /// Sign in with a device code, entered at a URL on any device, even when a browser could be opened here
         #[arg(long)]
         device_code: bool,
     },
-    /// Sign out of ChatGPT, revoking the sign-in and deleting it
+    /// Sign out of `ChatGPT`, revoking the sign-in and deleting it
     Logout,
-    /// Show whether ChatGPT is signed in, and whether an access token in the environment is used instead
+    /// Show whether `ChatGPT` is signed in, and whether an access token in the environment is used instead
     List,
 }
 
@@ -1091,7 +1088,7 @@ impl Run {
     ) -> Result<decision::api::Client, Error> {
         let api_key = self
             .api_key
-            .clone()
+            .as_ref()
             .ok_or_else(|| anyhow!("Give --api-key or set {API_KEY}."))?;
         let mut caches = vec![session.cache()?];
         if let Some(file) = &self.cache {
@@ -1432,22 +1429,20 @@ async fn resume(
         header.agent_model = agent_model;
     }
     let ran = async {
-        let rule_files = match session.rules()? {
-            Some(files) => files,
-            None => {
-                let files = scan::read_rule_files(&header.rules).map_err(scan_error)?;
-                session.save_rules(&files)?;
-                files
-            }
+        let rule_files = if let Some(files) = session.rules()? {
+            files
+        } else {
+            let files = scan::read_rule_files(&header.rules).map_err(scan_error)?;
+            session.save_rules(&files)?;
+            files
         };
         let rule_sets = scan::parse_rule_files(&rule_files).map_err(scan_error)?;
-        let source = match session.resolved()? {
-            Some(saved) => ResolvedSource::saved(saved, &header.request)?,
-            None => {
-                let source = ResolvedSource::resolve(&header.request, github_token).await?;
-                source.save(&session)?;
-                source
-            }
+        let source = if let Some(saved) = session.resolved()? {
+            ResolvedSource::saved(saved, &header.request)?
+        } else {
+            let source = ResolvedSource::resolve(&header.request, github_token).await?;
+            source.save(&session)?;
+            source
         };
         let (files, coverage, name) = source.open()?;
         let scope = ScanScope {
@@ -1491,15 +1486,14 @@ async fn proceed(
     name: &str,
 ) -> Result<u8, Error> {
     let files = selection.source();
-    let summary = match session.review()? {
-        Some((summary, _)) => summary,
-        None => {
-            let client = run.decision_client(session, decision_model)?;
-            let (found, summary) =
-                run_decision_scan(selection, &client, run.concurrency, coverage, name).await?;
-            session.save_findings(&found, &summary)?;
-            summary
-        }
+    let summary = if let Some((summary, _)) = session.review()? {
+        summary
+    } else {
+        let client = run.decision_client(session, decision_model)?;
+        let (found, summary) =
+            run_decision_scan(selection, &client, run.concurrency, coverage, name).await?;
+        session.save_findings(&found, &summary)?;
+        summary
     };
     let review = match agent {
         Some(agent) => agent.verify(session, files).await?,
@@ -1935,7 +1929,7 @@ fn print_review(
             let templates = Templates::new().context("the markdown templates")?;
             let markdown = output::review_markdown(&templates, review, &reported)
                 .context("the markdown review")?;
-            writeln!(std::io::stdout(), "{markdown}")?
+            writeln!(std::io::stdout(), "{markdown}")?;
         }
     }
     Ok(reported.len())

@@ -170,7 +170,7 @@ impl Pacing {
     fn lock(&self) -> MutexGuard<'_, PacingState> {
         self.state
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 

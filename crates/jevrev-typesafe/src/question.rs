@@ -50,6 +50,7 @@ pub struct State {
 
 impl State {
     /// State from text or structure.
+    #[must_use]
     pub fn new(entry: Entry) -> State {
         State { entry }
     }
@@ -69,6 +70,7 @@ pub struct NoulCriteria {
 
 impl NoulCriteria {
     /// Criteria from a description of a yes and of a no.
+    #[must_use]
     pub fn new(yes: Entry, no: Entry) -> NoulCriteria {
         NoulCriteria { yes, no }
     }
@@ -92,7 +94,7 @@ pub struct NoulQuestion {
 }
 
 impl NoulQuestion {
-    /// A Noul with optional criteria, nested at most NESTING_LIMIT levels within its criteria.
+    /// A Noul with optional criteria, nested at most `NESTING_LIMIT` levels within its criteria.
     pub fn new(
         instructions: Entry,
         criteria: Option<NoulCriteria>,
@@ -218,6 +220,7 @@ pub struct BoxQuestion {
 
 impl BoxQuestion {
     /// A Box from what to locate.
+    #[must_use]
     pub fn new(instructions: Entry) -> BoxQuestion {
         BoxQuestion { instructions }
     }
@@ -288,6 +291,7 @@ pub struct Asset {
 
 impl Asset {
     /// An image with its reference, format, data and the input tokens one use of it costs.
+    #[must_use]
     pub fn new(
         reference: AssetReference,
         format: ImageFormat,
@@ -322,7 +326,7 @@ impl Asset {
 }
 
 /// The images of one request: each reference once, all references together within
-/// ASSET_REFERENCES_LONGEST bytes. May be empty.
+/// `ASSET_REFERENCES_LONGEST` bytes. May be empty.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Assets {
     assets: Vec<Asset>,
@@ -422,7 +426,7 @@ impl Request {
     }
 }
 
-/// Checks that criteria whose deepest value nests this deep stay within NESTING_LIMIT,
+/// Checks that criteria whose deepest value nests this deep stay within `NESTING_LIMIT`,
 /// counting the criteria object or array itself as one level.
 fn criteria_within_nesting(deepest_value: Nesting) -> Result<(), JevError> {
     let nesting = deepest_value.deeper();

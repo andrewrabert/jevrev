@@ -58,6 +58,7 @@ impl UserAgent {
     }
 
     /// The product as text.
+    #[must_use]
     pub fn as_str(&self) -> &str {
         &self.product
     }
@@ -122,6 +123,7 @@ pub struct QuestionName {
 
 impl QuestionName {
     /// Any text names a question.
+    #[must_use]
     pub fn new(name: &str) -> QuestionName {
         QuestionName {
             name: name.to_owned(),
@@ -148,6 +150,7 @@ pub struct OptionName {
 
 impl OptionName {
     /// Any text names an option.
+    #[must_use]
     pub fn new(name: &str) -> OptionName {
         OptionName {
             name: name.to_owned(),
@@ -174,6 +177,7 @@ pub struct Text {
 
 impl Text {
     /// Any UTF-8 text.
+    #[must_use]
     pub fn new(text: &str) -> Text {
         Text {
             text: text.to_owned(),
@@ -191,10 +195,7 @@ impl Text {
         while let Some(character) = characters.next() {
             if character.is_ascii_alphabetic() {
                 let mut run: u64 = 1;
-                while characters
-                    .next_if(|next| next.is_ascii_alphabetic())
-                    .is_some()
-                {
+                while characters.next_if(char::is_ascii_alphabetic).is_some() {
                     run += 1;
                 }
                 total += if run <= ASCII_RUN_ONE_TOKEN_LONGEST {
@@ -244,7 +245,7 @@ impl Text {
     }
 }
 
-/// JSON structure: an object or array of finite values, nested at most NESTING_LIMIT levels,
+/// JSON structure: an object or array of finite values, nested at most `NESTING_LIMIT` levels,
 /// held as compact JSON.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Structure {
@@ -254,7 +255,7 @@ pub struct Structure {
 
 impl Structure {
     /// Parses JSON text into a structure; rejects non-JSON, non-finite numbers, values that are
-    /// not an object or array, and nesting beyond NESTING_LIMIT.
+    /// not an object or array, and nesting beyond `NESTING_LIMIT`.
     pub fn parse(json: &str) -> Result<Structure, JevError> {
         let (json, nesting) = wire::parse_structure(json)?;
         Ok(Structure { json, nesting })
@@ -279,11 +280,12 @@ pub struct Concurrency {
 
 impl Concurrency {
     /// A positive count of requests.
+    #[must_use]
     pub fn new(requests: NonZeroUsize) -> Concurrency {
         Concurrency { requests }
     }
 
-    pub(crate) fn requests(&self) -> NonZeroUsize {
+    pub(crate) fn requests(self) -> NonZeroUsize {
         self.requests
     }
 }
@@ -319,6 +321,7 @@ pub struct Wait {
 
 impl Wait {
     /// Any duration.
+    #[must_use]
     pub const fn new(duration: Duration) -> Wait {
         Wait { duration }
     }
@@ -398,6 +401,7 @@ impl Tokens {
     pub(crate) const NONE: Tokens = Tokens { tokens: 0 };
 
     /// Any number of tokens.
+    #[must_use]
     pub const fn new(tokens: u64) -> Tokens {
         Tokens { tokens }
     }
@@ -582,6 +586,7 @@ pub struct Attempts {
 
 impl Attempts {
     /// Any number of attempts.
+    #[must_use]
     pub const fn new(count: u32) -> Attempts {
         Attempts { count }
     }
@@ -605,6 +610,7 @@ impl Probability {
         unit_interval(value).map(|value| Probability { value })
     }
 
+    #[must_use]
     pub fn value(&self) -> f64 {
         self.value
     }
@@ -622,6 +628,7 @@ impl Confidence {
         unit_interval(value).map(|value| Confidence { value })
     }
 
+    #[must_use]
     pub fn value(&self) -> f64 {
         self.value
     }
@@ -639,6 +646,7 @@ impl Fraction {
         unit_interval(value).map(|value| Fraction { value })
     }
 
+    #[must_use]
     pub fn value(&self) -> f64 {
         self.value
     }
@@ -656,6 +664,7 @@ impl ExpectedScore {
         ExpectedScore { value }
     }
 
+    #[must_use]
     pub fn value(&self) -> f64 {
         self.value
     }
@@ -673,6 +682,7 @@ impl Level {
         Level { index }
     }
 
+    #[must_use]
     pub fn index(&self) -> usize {
         self.index
     }

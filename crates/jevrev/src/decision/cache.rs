@@ -23,6 +23,7 @@ impl CacheFile {
         Ok(CacheFile(PathBuf::from(value)))
     }
 
+    #[must_use]
     pub fn path(&self) -> &Path {
         &self.0
     }

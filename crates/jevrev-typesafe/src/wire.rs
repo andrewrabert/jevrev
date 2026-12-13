@@ -56,7 +56,7 @@ pub struct Endpoint {
 }
 
 impl Endpoint {
-    /// Parses an http or https URL, such as SYSTEM_ONE_ENDPOINT.
+    /// Parses an http or https URL, such as `SYSTEM_ONE_ENDPOINT`.
     pub fn parse(url: &str) -> Result<Endpoint, JevError> {
         let url = reqwest::Url::parse(url).map_err(|_| JevError::InvalidEndpoint)?;
         if !HTTP_SCHEMES.contains(&url.scheme()) {
