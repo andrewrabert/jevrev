@@ -3,9 +3,10 @@ name = "jevrev-typesafe"
 version.workspace = true
 edition.workspace = true
 publish = false
-description = "Client for the jev System One API: build, size, pace, send and read typed questions."
+description = "TypeSafe API client"
 
 [dependencies]
+base64.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -14,7 +15,7 @@ tracing.workspace = true
 
 [dev-dependencies]
 rustls.workspace = true
-tokio = { workspace = true, features = ["io-util", "test-util"] }
+tokio = { workspace = true, features = ["io-util"] }
 tracing-subscriber.workspace = true
 
 [lints]

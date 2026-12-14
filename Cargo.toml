@@ -23,6 +23,7 @@ too_many_lines = "allow"
 anstream = { version = "1", default-features = false, features = ["auto"] }
 anstyle = "1"
 anyhow = "1"
+base64 = "0.23"
 clap = { version = "4", features = ["derive", "env"] }
 dotenvy = "0.15"
 etcetera = "0.11"
