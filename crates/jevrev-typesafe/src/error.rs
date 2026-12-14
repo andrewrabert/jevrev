@@ -1,175 +1,89 @@
-//! The crate's one error type: every way a call or a construction can fail.
-
 use std::fmt;
 
 use crate::caller::{
-    AssetReference, Attempts, Bytes, Count, Detail, Nesting, OptionName, QuestionName, Tokens, Wait,
+    AssetReference, Bytes, Count, Detail, Nesting, OptionName, QuestionName, Tokens,
 };
+use crate::client::MAX_RETRIES;
 use crate::estimate::Context;
-use crate::pacing::Refusal;
 
-/// What went wrong, and what the caller can do about it.
 #[derive(Clone, Debug, PartialEq)]
 pub enum JevError {
-    /// The API key is empty or has characters a bearer token cannot carry. Fix the key.
     InvalidApiKey,
-    /// The user agent is blank or has characters a header cannot carry. Fix the user agent.
     InvalidUserAgent,
-    /// The model name is empty. Name a model or alias.
     EmptyModel,
-    /// The endpoint is not an http or https URL. Fix the endpoint.
     InvalidEndpoint,
-    /// The fields do not serialize. Give fields with string keys.
     Unserializable,
-    /// The fields are not named fields or a list. Give them as text instead.
     NotFields,
-    /// A value nests deeper than the nesting limit. Flatten it.
     TooDeep {
-        /// How deeply it nests.
         nesting: Nesting,
-        /// The nesting limit.
         limit: Nesting,
     },
-    /// A request timeout of zero. Allow some time.
-    ZeroTimeout,
-    /// An asset reference is empty, only whitespace, or over 1,024 bytes. Use a short unique one.
     InvalidAssetReference,
-    /// Image data is not padded standard base64. Encode it again.
-    InvalidImageData,
-    /// An image file is over the size limit. Send a smaller image.
     ImageTooLarge {
-        /// The decoded size.
         size: Bytes,
-        /// The largest image file.
         limit: Bytes,
     },
-    /// A Choice has too few or too many options. Offer between least and most.
     ChoiceOptionCount {
-        /// How many options were given.
         count: Count,
-        /// The fewest allowed.
         least: Count,
-        /// The most allowed.
         most: Count,
     },
-    /// A Score has too few or too many levels. Give between least and most.
     ScoreLevelCount {
-        /// How many levels were given.
         count: Count,
-        /// The fewest allowed.
         least: Count,
-        /// The most allowed.
         most: Count,
     },
-    /// Two options of one Choice share a name. Rename one.
     DuplicateOptionName {
-        /// The repeated name.
         name: OptionName,
     },
-    /// A request has no questions. Ask at least one.
     NoQuestions,
-    /// Two questions of one request share a name. Rename one.
     DuplicateQuestionName {
-        /// The repeated name.
         name: QuestionName,
     },
-    /// Two assets of one request share a reference. Give each its own.
     DuplicateAssetReference {
-        /// The repeated reference.
         reference: AssetReference,
     },
-    /// All asset references of a request together are too long. Use shorter references.
     AssetReferencesTooLong {
-        /// Their total size.
         size: Bytes,
-        /// The most allowed.
         limit: Bytes,
     },
-    /// A Box question in a request without an image. Add the image as an asset.
     BoxWithoutImage,
-    /// The HTTP client could not be set up. Check the platform's TLS support.
     TransportUnavailable,
-    /// The request was not sent: its estimate reached the refusal share of a context limit.
-    /// Shorten the state or questions, split the request, or use long context.
     TooLongEstimated {
-        /// Which context limit.
         context: Context,
-        /// The estimated tokens.
         estimate: Tokens,
-        /// The limit.
         limit: Tokens,
     },
-    /// The body is over the body size limit (checked before sending, or reported by jev).
-    /// Send less.
     BodyTooLarge {
-        /// The body size.
         size: Bytes,
-        /// The limit.
         limit: Bytes,
     },
-    /// jev answered that the request is longer than the model's context length. Shorten it.
     TooLongAnswered {
-        /// What jev said.
         detail: Detail,
     },
-    /// jev answered that the request breaks a request rule. Fix the request.
     BrokenRequestRule {
-        /// What jev said.
         detail: Detail,
     },
-    /// jev rejected the API key. Use a valid key.
     BadKey,
-    /// jev does not accept the body's encoding. Send plain UTF-8 JSON.
     UnsupportedEncoding {
-        /// What jev said.
         detail: Detail,
     },
-    /// jev found the request invalid. Fix the field the detail names.
     ValidationFailed {
-        /// What jev said.
         detail: Detail,
     },
-    /// jev refused the request and asked for a wait longer than the longest honoured wait.
-    /// Try again after the wait.
-    RateLimitedWaitTooLong {
-        /// Rate limited or overloaded.
-        refusal: Refusal,
-        /// The wait jev asked for.
-        asked: Wait,
-        /// The longest wait the client honours.
-        longest: Wait,
-    },
-    /// jev refused the request every time it was sent. Try again later or send less.
-    RateLimitedAttempts {
-        /// The last refusal.
-        refusal: Refusal,
-        /// How many times the request was sent.
-        attempts: Attempts,
-    },
-    /// The request could not reach jev, or timed out, every time it was sent. Check the
-    /// network and the endpoint.
-    ConnectionFailed {
-        /// How many times the request was sent.
-        attempts: Attempts,
-    },
-    /// jev failed in a way the API does not document. Try again later.
+    RateLimited,
+    Overloaded,
+    ConnectionFailed,
     ServerFailure {
-        /// What jev said.
         detail: Detail,
     },
-    /// jev answered with a body that does not match the response schema.
     MalformedResponse {
-        /// What was wrong.
         detail: Detail,
     },
-    /// jev answered a question that was not asked.
     UnaskedAnswer {
-        /// The name jev answered.
         name: QuestionName,
     },
-    /// jev gave no answer to a question that was asked.
     MissingAnswer {
-        /// The name left unanswered.
         name: QuestionName,
     },
 }
@@ -198,15 +112,11 @@ impl fmt::Display for JevError {
                     "a value nests {nesting} levels, over the limit of {limit}"
                 )
             }
-            JevError::ZeroTimeout => write!(formatter, "a request timeout must be positive"),
             JevError::InvalidAssetReference => {
                 write!(
                     formatter,
                     "an asset reference is empty, only whitespace, or too long"
                 )
-            }
-            JevError::InvalidImageData => {
-                write!(formatter, "image data is not padded standard base64")
             }
             JevError::ImageTooLarge { size, limit } => {
                 write!(
@@ -284,24 +194,22 @@ impl fmt::Display for JevError {
             JevError::ValidationFailed { detail } => {
                 write!(formatter, "jev found the request invalid: {detail}")
             }
-            JevError::RateLimitedWaitTooLong {
-                refusal,
-                asked,
-                longest,
-            } => write!(
-                formatter,
-                "jev answered {refusal} and asked for a wait of {asked}, longer than the longest honoured wait of {longest}"
-            ),
-            JevError::RateLimitedAttempts { refusal, attempts } => {
+            JevError::RateLimited => {
                 write!(
                     formatter,
-                    "jev answered {refusal} to all {attempts} attempts"
+                    "jev answered rate limited after {MAX_RETRIES} retries"
                 )
             }
-            JevError::ConnectionFailed { attempts } => {
+            JevError::Overloaded => {
                 write!(
                     formatter,
-                    "the request could not reach jev in {attempts} attempts"
+                    "jev answered overloaded after {MAX_RETRIES} retries"
+                )
+            }
+            JevError::ConnectionFailed => {
+                write!(
+                    formatter,
+                    "the request could not reach jev after {MAX_RETRIES} retries"
                 )
             }
             JevError::ServerFailure { detail } => write!(formatter, "jev failed: {detail}"),

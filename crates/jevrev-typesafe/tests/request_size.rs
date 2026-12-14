@@ -37,17 +37,12 @@ fn warned(fragments: &[&str]) -> bool {
     })
 }
 
-// "word " is one token and a free space; the question {"type":"noul","instructions":"x"}
-// is 19 tokens; every request adds 270.
-
-// Behaviour 12
 #[tokio::test]
 async fn a_longest_question_at_the_warning_share_of_the_per_question_limit_logs_a_warning_and_sends()
  {
     capture_logs();
     let server = Server::start(|_| Reply::answer()).await;
     let client = client(&server, 1);
-    // 29,711 + 19 + 270 = 30,000: at least 90% and under 120% of 32,000.
     let state = "word ".repeat(29_711);
     ask(&client, request(&state, &["x"]))
         .await
@@ -61,7 +56,6 @@ async fn a_longest_question_at_the_warning_share_of_the_per_question_limit_logs_
     assert_eq!(server.arrival_times().len(), 1);
 }
 
-// Behaviour 13
 #[tokio::test]
 async fn all_questions_at_the_warning_share_of_the_per_request_limit_log_a_warning_and_send() {
     capture_logs();
@@ -72,8 +66,6 @@ async fn all_questions_at_the_warning_share_of_the_per_request_limit_log_a_warni
     })
     .await;
     let client = client(&server, 1);
-    // Each question: 18 + 19,900 = 19,918. All: 1 + 3 * 19,918 + 270 = 60,025, at least 90%
-    // and under 120% of 64,000; one: 1 + 19,918 + 270 = 20,189, under 90% of 32,000.
     let instructions = "word ".repeat(19_900);
     let asked = [
         instructions.as_str(),
@@ -92,13 +84,11 @@ async fn all_questions_at_the_warning_share_of_the_per_request_limit_log_a_warni
     assert_eq!(server.arrival_times().len(), 1);
 }
 
-// Behaviour 14
 #[tokio::test]
-async fn a_longest_question_at_the_refusal_share_of_the_per_question_limit_returns_too_long_without_sending()
+async fn a_longest_question_at_the_too_long_share_of_the_per_question_limit_returns_too_long_without_sending()
  {
     let server = Server::start(|_| Reply::answer()).await;
     let client = client(&server, 1);
-    // 39,711 + 19 + 270 = 40,000: at least 120% of 32,000.
     let state = "word ".repeat(39_711);
     let error = ask(&client, request(&state, &["x"]))
         .await
@@ -115,14 +105,11 @@ async fn a_longest_question_at_the_refusal_share_of_the_per_question_limit_retur
     assert_eq!(server.arrival_times(), [] as [std::time::Duration; 0]);
 }
 
-// Behaviour 15
 #[tokio::test]
-async fn all_questions_at_the_refusal_share_of_the_per_request_limit_return_too_long_without_sending()
+async fn all_questions_at_the_too_long_share_of_the_per_request_limit_return_too_long_without_sending()
  {
     let server = Server::start(|_| Reply::answer()).await;
     let client = client(&server, 1);
-    // Each question: 18 + 25,500 = 25,518. All: 1 + 3 * 25,518 + 270 = 76,825, at least 120%
-    // of 64,000; one: 1 + 25,518 + 270 = 25,789, under 120% of 32,000.
     let instructions = "word ".repeat(25_500);
     let asked = [
         instructions.as_str(),

@@ -1,31 +1,21 @@
-//! The client: one call sizes a request, then sends it, paced and retried, until jev answers
-//! or the call gives up.
+use std::time::Duration;
 
 use crate::answer::Response;
-use crate::caller::{ApiKey, Concurrency, RequestTimeout, Retries, UserAgent};
+use crate::caller::{ApiKey, Concurrency, RequestTimeout, RetryAfter, UserAgent};
 use crate::error::JevError;
 use crate::estimate::SizedRequest;
-use crate::pacing::{AskedWait, Held, LONGEST_HONOURED_WAIT, Pacing, RETRY_COUNT, Refusal};
+use crate::http::{Endpoint, Transport, Unanswered};
 use crate::question::Request;
-use crate::wire::{Endpoint, Unanswered, Wire};
 
-/// Sends System One requests to jev.
+pub(crate) const MAX_RETRIES: u32 = 4;
+const DEFAULT_RETRY_AFTER: RetryAfter = RetryAfter::new(Duration::from_secs(2));
+
 pub struct Client {
-    wire: Wire,
-    pacing: Pacing,
+    transport: Transport,
     timeout: RequestTimeout,
 }
 
-/// Why an attempt is retried.
-enum Retried {
-    /// jev refused it.
-    Refused(Refusal),
-    /// It did not reach jev, or timed out.
-    ConnectionFailed,
-}
-
 impl Client {
-    /// A client that keeps at most `concurrency` requests in flight, each within `timeout`.
     pub fn new(
         api_key: ApiKey,
         user_agent: &UserAgent,
@@ -34,51 +24,37 @@ impl Client {
         timeout: RequestTimeout,
     ) -> Result<Client, JevError> {
         Ok(Client {
-            wire: Wire::new(api_key, user_agent, endpoint, concurrency)?,
-            pacing: Pacing::new(),
+            transport: Transport::new(api_key, user_agent, endpoint, concurrency)?,
             timeout,
         })
     }
 
-    /// Asks jev a request: its answers, or why there are none.
     pub async fn ask(&self, request: &Request) -> Result<Response, JevError> {
         let sized = SizedRequest::new(request)?;
-        let mut retries = Retries::NONE;
+        let mut retries = 0;
         loop {
-            let in_flight = self.wire.in_flight().await;
-            self.pacing.start().await;
-            let timeout = self.pacing.timeout(self.timeout);
-            let failure = match self.wire.send(in_flight, &sized, timeout).await {
-                Ok(response) => {
-                    self.pacing.answered();
-                    return Ok(response);
-                }
-                Err(Unanswered::Failed(error)) => return Err(error),
-                Err(Unanswered::Refused(refusal, asked)) => {
-                    if let Held::TooLong { asked: wait } = self.pacing.refused(asked, retries) {
-                        return Err(JevError::RateLimitedWaitTooLong {
-                            refusal,
-                            asked: wait,
-                            longest: LONGEST_HONOURED_WAIT,
-                        });
+            let in_flight = self.transport.in_flight().await;
+            let (error, retry_after) =
+                match self.transport.send(in_flight, &sized, self.timeout).await {
+                    Ok(response) => return Ok(response),
+                    Err(Unanswered::Failed(error)) => return Err(error),
+                    Err(Unanswered::RateLimited(retry_after)) => (
+                        JevError::RateLimited,
+                        retry_after.unwrap_or(DEFAULT_RETRY_AFTER),
+                    ),
+                    Err(Unanswered::Overloaded(retry_after)) => (
+                        JevError::Overloaded,
+                        retry_after.unwrap_or(DEFAULT_RETRY_AFTER),
+                    ),
+                    Err(Unanswered::ConnectionFailed) => {
+                        (JevError::ConnectionFailed, DEFAULT_RETRY_AFTER)
                     }
-                    Retried::Refused(refusal)
-                }
-                Err(Unanswered::ConnectionFailed) => {
-                    self.pacing.refused(AskedWait::NotAsked, retries);
-                    Retried::ConnectionFailed
-                }
-            };
-            if retries >= RETRY_COUNT {
-                let attempts = retries.attempts();
-                return Err(match failure {
-                    Retried::Refused(refusal) => {
-                        JevError::RateLimitedAttempts { refusal, attempts }
-                    }
-                    Retried::ConnectionFailed => JevError::ConnectionFailed { attempts },
-                });
+                };
+            if retries == MAX_RETRIES {
+                return Err(error);
             }
-            retries = retries.next();
+            retries += 1;
+            tokio::time::sleep(retry_after.duration()).await;
         }
     }
 }

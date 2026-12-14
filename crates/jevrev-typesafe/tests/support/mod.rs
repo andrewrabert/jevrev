@@ -1,5 +1,3 @@
-//! Test support: a scripted jev stand-in on a local socket that records when each request
-//! arrives and what it carries, and helpers to build clients and requests.
 #![allow(dead_code)]
 
 use std::num::NonZeroUsize;
@@ -16,13 +14,10 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-/// Longer than any test runs, so no request times out.
 const LONG_TIMEOUT: Duration = Duration::from_secs(36_000);
 
-/// The user agent every test client sends.
 pub const USER_AGENT: &str = "tests/1.2.3-dev+abc1234";
 
-/// How the stand-in answers one request.
 #[derive(Clone)]
 pub struct Reply {
     status: u16,
@@ -41,28 +36,24 @@ impl Reply {
         }
     }
 
-    /// This status with a short JSON detail.
     pub fn status(status: u16) -> Reply {
         Reply {
             status,
-            body: r#"{"detail":"refused"}"#.to_owned(),
+            body: r#"{"detail":"failed"}"#.to_owned(),
             ..Reply::answer()
         }
     }
 
-    /// Adds a response header.
     pub fn header(mut self, name: &str, value: &str) -> Reply {
         self.headers.push((name.to_owned(), value.to_owned()));
         self
     }
 
-    /// Replaces the body.
     pub fn body(mut self, body: &str) -> Reply {
         body.clone_into(&mut self.body);
         self
     }
 
-    /// Answers only after this delay.
     pub fn after(mut self, delay: Duration) -> Reply {
         self.delay = delay;
         self
@@ -85,7 +76,6 @@ impl Reply {
     }
 }
 
-/// One request as the stand-in received it.
 struct Arrival {
     at: Duration,
     head: String,
@@ -98,7 +88,6 @@ pub struct Server {
 }
 
 impl Server {
-    /// Starts the stand-in; script maps the arrival number (from zero) to the reply.
     pub async fn start<F>(script: F) -> Server
     where
         F: Fn(usize) -> Reply + Send + Sync + 'static,
@@ -130,7 +119,6 @@ impl Server {
         self.endpoint.clone()
     }
 
-    /// When each request arrived, from the stand-in's start, in arrival order.
     pub fn arrival_times(&self) -> Vec<Duration> {
         self.arrivals
             .lock()
@@ -140,7 +128,6 @@ impl Server {
             .collect()
     }
 
-    /// Each request's request line and headers, in arrival order.
     pub fn arrival_heads(&self) -> Vec<String> {
         self.arrivals
             .lock()
@@ -150,7 +137,6 @@ impl Server {
             .collect()
     }
 
-    /// Each request's body, in arrival order.
     pub fn arrival_bodies(&self) -> Vec<Vec<u8>> {
         self.arrivals
             .lock()
@@ -225,7 +211,6 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .position(|window| window == needle)
 }
 
-/// A client of the stand-in with this concurrency.
 pub fn client(server: &Server, concurrency: usize) -> Arc<Client> {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     Arc::new(
@@ -234,13 +219,12 @@ pub fn client(server: &Server, concurrency: usize) -> Arc<Client> {
             &UserAgent::new(USER_AGENT).expect("user agent"),
             server.endpoint(),
             Concurrency::new(NonZeroUsize::new(concurrency).expect("concurrency")),
-            RequestTimeout::new(LONG_TIMEOUT).expect("timeout"),
+            RequestTimeout::new(LONG_TIMEOUT),
         )
         .expect("client"),
     )
 }
 
-/// A request with a text state and one Noul per instruction, named q0, q1, ...
 pub fn request(state: &str, instructions: &[&str]) -> Request {
     let questions = instructions
         .iter()
@@ -263,7 +247,6 @@ pub fn request(state: &str, instructions: &[&str]) -> Request {
     .expect("request")
 }
 
-/// Asks in a task of its own.
 pub fn ask(client: &Arc<Client>, request: Request) -> JoinHandle<Result<Response, JevError>> {
     let client = Arc::clone(client);
     tokio::spawn(async move { client.ask(&request).await })

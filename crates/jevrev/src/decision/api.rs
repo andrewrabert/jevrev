@@ -143,7 +143,7 @@ pub struct NoulAnswer {
     pub probability: Probability,
 }
 
-/// Asks jev through the `jevrev-typesafe` client, which sizes, paces and retries each request,
+/// Asks jev through the `jevrev-typesafe` client, which sizes and retries each request,
 /// and keeps every answer in the caches.
 #[derive(Clone)]
 pub struct Client {
@@ -199,8 +199,8 @@ pub struct Probability(f64);
 
 impl Timeout {
     /// The timeout as jev's client takes it; no limit is the longest time there is.
-    fn request(self) -> Result<RequestTimeout, Error> {
-        Ok(RequestTimeout::new(self.0.unwrap_or(Duration::MAX))?)
+    fn request(self) -> RequestTimeout {
+        RequestTimeout::new(self.0.unwrap_or(Duration::MAX))
     }
 }
 
@@ -240,7 +240,7 @@ impl Client {
             &jevrev_typesafe::UserAgent::new(crate::USER_AGENT)?,
             Endpoint::parse(url.as_str()).map_err(|e| anyhow!("{url}: {e}"))?,
             jevrev_typesafe::Concurrency::new(concurrency.non_zero()),
-            timeout.request()?,
+            timeout.request(),
         )?;
         Ok(Client {
             jev: Arc::new(jev),
@@ -536,10 +536,7 @@ mod tests {
     #[test]
     fn a_timeout_is_a_positive_number_of_seconds_or_inf() {
         for timeout in ["1.5", "90", "inf"] {
-            assert!(
-                Timeout::try_new(timeout).unwrap().request().is_ok(),
-                "{timeout}"
-            );
+            assert!(Timeout::try_new(timeout).is_ok(), "{timeout}");
         }
         for timeout in ["0", "-1", "soon"] {
             assert!(Timeout::try_new(timeout).is_err(), "{timeout}");
