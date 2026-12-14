@@ -1,0 +1,214 @@
+description: >-
+  The Python surface of a change: the API objects the change adds or modifies, one to a line,
+  each as its kind keyword (def, class, attr, mod or type) and its dotted path at dst.
+  Only definitions are listed, never names a module imports, so a re-export from __init__.py is not
+  on it.
+  The rules judge whether the surface reads as a domain model that is correct by construction: each
+  domain concept has a type that holds it and owns its behavior, and every name speaks the domain's
+  language. A rule judges the objects together, from their keywords and paths.
+  Not calibrated.
+when:
+  - angle: [surface]
+    language: [python]
+error_threshold: 0.5
+rules:
+  # --- Correct by construction --------------------------------------------------------------------
+  - flags: Any added def is named for checking or cleaning a value, such as validate, check, ensure, is_valid, normalize, sanitize or coerce, so no type holds that value's invariant.
+    good:
+      - >-
+        Correct by construction: the type holds the invariant, so nothing needs checking.
+      - >-
+        type apiary.hives.HiveId, whose type holds what a hive id may be. def apiary.queens.verify,
+        a domain action on a queen.
+    bad:
+      - >-
+        Not correct by construction: a function checks what a type should hold.
+      - >-
+        def apiary.hives.validate_hive_id, def apiary.harvest.ensure_positive_weight,
+        def apiary.colony.normalize_queen_name, def apiary.frames.is_valid_frame_count.
+  - flags: Any added def that is not on a class converts between a raw value and a domain concept, such as parse_x, to_x, from_x or x_to_y, instead of a constructor on the concept's type.
+    good:
+      - >-
+        Correct by construction: the concept's type builds itself from the raw value.
+      - >-
+        def apiary.hives.HiveId.parse, def apiary.models.Hive.from_row, def apiary.harvest.Extract.to_json.
+    bad:
+      - >-
+        Not correct by construction: a loose function turns raw values into the concept, outside its type.
+      - >-
+        def apiary.hives.parse_hive_id, def apiary.models.hive_from_row,
+        def apiary.harvest.extract_to_json, def apiary.colony.to_queen.
+  - flags: Several added attr objects of one module or class share a prefix or suffix and name the members of one closed set, which one enum or Literal would hold.
+    good:
+      - >-
+        Correct by construction: one type holds the closed set, so no other value exists.
+      - >-
+        One class apiary.hives.Status with the attrs apiary.hives.Status.ACTIVE and
+        apiary.hives.Status.SWARMED. attr apiary.settings.DEFAULT_FRAMES next to attr
+        apiary.settings.MAX_SUPERS, which share no part.
+    bad:
+      - >-
+        Not correct by construction: loose constants leave any other value possible.
+      - >-
+        attr apiary.hives.ACTIVE_STATUS, attr apiary.hives.SWARMED_STATUS and attr
+        apiary.hives.DEAD_STATUS. attr apiary.harvest.GRADE_LIGHT, attr apiary.harvest.GRADE_AMBER
+        and attr apiary.harvest.GRADE_DARK.
+  - flags: Any added attr or def names a boolean state of its class, such as is_x, has_x, x_flag or x_enabled, so the class holds its states as flags instead of one type per state.
+    good:
+      - >-
+        Correct by construction: each state is its own type, so a state's fields exist only in it.
+      - >-
+        class apiary.hives.ActiveHive and class apiary.hives.SwarmedHive. attr apiary.hives.Hive.status
+        holding one class apiary.hives.Status.
+    bad:
+      - >-
+        Not correct by construction: flags allow contradictory states together.
+      - >-
+        attr apiary.hives.Hive.is_swarmed, attr apiary.hives.Hive.has_queen,
+        attr apiary.harvest.Extract.filtered_flag, def apiary.colony.Colony.is_queenless.
+  - flags: Added attrs of one class come in sets that cannot all hold at once, such as a result and an error, or a start and a failure, so the class allows combinations a union of types would rule out.
+    good:
+      - >-
+        Correct by construction: each outcome is its own type, so impossible combinations cannot exist.
+      - >-
+        class apiary.harvest.Extracted with attr apiary.harvest.Extracted.weight, and class
+        apiary.harvest.Failed with attr apiary.harvest.Failed.reason.
+    bad:
+      - >-
+        Not correct by construction: one class allows fields that cannot hold together.
+      - >-
+        attr apiary.harvest.Extract.weight next to attr apiary.harvest.Extract.error.
+        attr apiary.inspect.Inspection.finished_at next to attr apiary.inspect.Inspection.aborted_at.
+  - flags: Any added name says its value is a raw representation, such as x_id, x_str, x_json, x_dict, x_raw or x_data, so a raw value stands where a domain type belongs.
+    good:
+      - >-
+        Correct by construction: the value is a domain type, which holds what it may be.
+      - >-
+        attr apiary.hives.Hive.queen, attr apiary.harvest.Extract.weight, type apiary.hives.HiveId.
+    bad:
+      - >-
+        Not correct by construction: a raw value stands where a domain type belongs.
+      - >-
+        attr apiary.hives.Hive.queen_id, def apiary.hives.load_hive_json,
+        attr apiary.harvest.Extract.weight_str, attr apiary.colony.Colony.raw_census.
+  # --- Domain-driven design ------------------------------------------------------------------------
+  - flags: Any added def is named for its own mechanics, such as building, formatting, parsing, converting, extracting, wrapping or computing, and not for a domain action, so the concept it works on has no type or method that owns that behavior.
+    good:
+      - >-
+        Domain: each behavior is a domain action, or lives on the type it concerns.
+      - >-
+        def apiary.harvest.schedule, def apiary.queens.verify, def apiary.harvest.Extract.weigh,
+        def apiary.models.Hive.from_row, a constructor on the type it builds.
+    bad:
+      - >-
+        Not domain: helpers named for mechanics stand in for a missing type or method.
+      - >-
+        def apiary.handlers.build_error_body, def apiary.colony.parse_row,
+        def apiary.queens.decode_tag_value, def apiary.harvest.compute_yield_from_frames,
+        def apiary.reports.format_hive_line.
+  - flags: An added class has attrs and few or no defs, and module-level defs next to it are named for acting on it, so its behavior lives outside it.
+    good:
+      - >-
+        Domain: the type owns its behavior.
+      - >-
+        class apiary.hives.Hive with def apiary.hives.Hive.weigh and def apiary.hives.Hive.split.
+    bad:
+      - >-
+        Not domain: an anemic type, its behavior in loose functions beside it.
+      - >-
+        class apiary.hives.Hive with attr apiary.hives.Hive.frames and attr apiary.hives.Hive.queen,
+        next to def apiary.hives.weigh_hive and def apiary.hives.split_hive.
+  - flags: Any added name is a vague role or generic noun, such as Manager, Processor, Helper, Service, Util, Data, Info, Wrapper, process, handle, run, item or obj, and not a domain concept or action.
+    good:
+      - >-
+        Domain: every name is a concept or action of the domain.
+      - >-
+        class apiary.hives.Hive, class apiary.harvest.Extractor, def apiary.harvest.Extract.weigh,
+        attr apiary.colony.Colony.queen.
+    bad:
+      - >-
+        Not domain: role words and generic nouns say nothing about the domain.
+      - >-
+        class apiary.hives.HiveManager, class apiary.harvest.HarvestProcessor,
+        class apiary.colony.ColonyHelper, class apiary.hives.HiveData, def apiary.harvest.process,
+        attr apiary.colony.Colony.info.
+  - flags: An added mod object is named for what kind of code it holds or for a technical layer, not for a domain concept.
+    good:
+      - >-
+        Domain: modules are named for domain concepts.
+      - >-
+        mod apiary.hives, mod apiary.harvest.grading, mod apiary.colony.inspection.
+    bad:
+      - >-
+        Not domain: modules named for code kinds or layers hide what they are about.
+      - >-
+        mod apiary.utils, mod apiary.hives.helpers, mod apiary.common, mod apiary.misc,
+        mod apiary.services, mod apiary.managers, mod apiary.hives.models.
+  - flags: An added class is named only for being shared or for being a base, with no word saying what the class is or does.
+    good:
+      - >-
+        Domain: each class says what it is.
+      - >-
+        class apiary.hives.HiveArgs, class apiary.hives.InspectionMixin, class apiary.hives.BaseHive.
+    bad:
+      - >-
+        Not domain: a class named only for being shared names no concept.
+      - >-
+        class apiary.hives.Common, class apiary.handlers.Base, class apiary.models.Shared,
+        class apiary.mixins.Mixin.
+  - flags: An added object's name repeats the name of the module or class it is in, so its dotted path says one word twice.
+    good:
+      - >-
+        Domain: each name says its word once, where it belongs.
+      - >-
+        class apiary.hives.Mixin, class apiary.harvest.Handler, def apiary.colony.Client.get. A
+        name that repeats its module because it is the module's one main type, such as class
+        apiary.hive.Hive.
+    bad:
+      - >-
+        Not domain: the path repeats a word, so the name says nothing new.
+      - >-
+        class apiary.hives.HivesMixin, class apiary.harvest_handler.HarvestHandler,
+        def apiary.colony.ColonyClient.get_colony, attr apiary.config.Config.CONFIG_PATH.
+  - flags: Two added objects name one concept, action or noun with two different words or spellings.
+    good:
+      - >-
+        Domain: one concept, one word.
+      - >-
+        def apiary.colony.Client.get_hive and def apiary.colony.Client.get_queen. Two words that
+        mean different things, such as def apiary.hives.create and def apiary.hives.split.
+    bad:
+      - >-
+        Not domain: two words for one concept split the domain's language.
+      - >-
+        def apiary.colony.Client.get_hive next to def apiary.colony.Client.fetch_queen.
+        def apiary.hives.remove next to def apiary.frames.delete. class apiary.reports.HrvstSummary
+        next to class apiary.reports.HarvestDetail.
+  - flags: Any added name is abbreviated or cryptic, so it does not read as a word of the domain.
+    good:
+      - >-
+        Domain: names are whole words of the domain.
+      - >-
+        attr apiary.hives.Hive.configuration, class apiary.colony.Census, def apiary.queens.Queen.mark.
+    bad:
+      - >-
+        Not domain: abbreviations are not words of the domain.
+      - >-
+        attr apiary.hives.Hive.cfg, class apiary.colony.CensusMgr, attr apiary.harvest.Extract.qty,
+        def apiary.queens.mrk, attr apiary.inspect.Inspection.ctx.
+  - flags: The objects of a module, or the tree of modules, do not capture the intent of the code, so a reader who sees only their paths cannot form even a vague picture of the domain the code executes, because the surface is shaped by how the code works and not by the domain it carries out.
+    good:
+      - >-
+        Domain: the surface is the domain the code executes, so its paths say what the code is for.
+      - >-
+        class apiary.hives.Hive, attr apiary.hives.Hive.queen, def apiary.hives.Hive.split,
+        def apiary.hives.Hive.inspect, class apiary.queens.Queen, def apiary.queens.Queen.mark,
+        class apiary.harvest.Extract. A hive has a queen, can be split and inspected, and its
+        honey is extracted.
+    bad:
+      - >-
+        Not domain: the surface is the code's mechanics, so its intent is lost under them.
+      - >-
+        def apiary.hives.load_rows, def apiary.hives.merge_records, def apiary.hives.apply_updates,
+        def apiary.hives.flatten, def apiary.hives.write_output, attr apiary.hives.DEFAULTS. A tree
+        of mod apiary.loading, mod apiary.merging, mod apiary.output.

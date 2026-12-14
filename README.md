@@ -1,112 +1,82 @@
-# jevrev
+# jev-lint
 
-jevrev is a CLI that reviews code against rules you write and reports each place the code breaks one. You can use it in two ways:
+A CLI that runs jev over the change between two commits of a git directory and prints each finding as a line of JSON.
 
-- **As a linter.** Scan a directory, a git diff, or a GitHub pull request and print the findings.
-- **As a review workflow.** Save the findings to a review file, confirm or reject each one with a reason, then print the confirmed findings as markdown or post them as a review on the pull request.
+## Installation
 
-## Setup
-
-```sh
-uv tool install .
-export TYPESAFE_API_KEY=...
-export JEVREV_RULES=~/rules/python:~/rules/prose
+```bash
+uv tool install git+https://github.com/andrewrabert/jevrev@python
 ```
 
-jevrev asks jev whether code breaks the rules in your rule sets. A rule set is a YAML file of rules, each describing a defect with examples of code that has it and code that doesn't. `JEVREV_RULES` lists directories of rule sets in the system's path-list syntax (`:`-separated on Unix). Each rule set has a `when:` block that names the files it applies to, so a scan of a whole repo checks each file only against the rule sets that match it. [example_rules](example_rules) holds examples.
+## Development
 
-To scan GitHub or post to it, jevrev needs a GitHub token. See [GitHub](#github).
-
-## Run it as a linter
-
-```sh
-jevrev scan src
+```shell
+just setup       # sync the dependencies
+just lint        # ruff format + ruff check --fix
+just test        # coverage run + report
 ```
 
-jevrev prints each finding on one line as `file:lines [index] rule probability state`. The state is what of the file jev was given: `file`, the whole file; `hunk`, one hunk of a change; `hunks`, all of a file's changed hunks; or `language`, one range of the file that a language yields, such as a function. The probability is jev's estimate that the lines break the rule. The text of the rule follows on the next line, and a summary line ends the output. Output is in color when stdout is a terminal.
+## Configuration
 
-jevrev exits 0 with no findings, 1 with findings, and 2 on any error, so CI or a pre-commit hook can fail on findings. `--exit-zero` makes it exit 0 even with findings.
+`jev-lint` is configured through environment variables (or the env file `JEV_LINT_ENV_FILE` names).
 
-## Review findings before publishing them
-
-Some of jev's findings are false positives. The review workflow lets you, or an agent, decide on each finding before jevrev posts anything to the pull request.
-
-```sh
-# 1. Scan the pull request and create the review file. The file must not already exist.
-jevrev -r pr12.json scan-github ORG/NAME --pr 12
-
-# 2. List the findings that still need a verdict, one JSON object per line.
-jevrev -r pr12.json pending
-
-# 3. Confirm or reject each finding by its [index], with a one-sentence reason.
-jevrev -r pr12.json confirm 1 "The handler returns an error response instead of raising"
-jevrev -r pr12.json reject 2 "The error return is on an unchanged line"
-
-# 4. Publish. Both commands refuse to run until every finding has a verdict.
-jevrev -r pr12.json show --format md   # print the confirmed findings as markdown
-jevrev -r pr12.json submit-github      # post them as a pull request review with inline comments
-```
-
-Each step in more detail:
-
-1. **Scan with `-r`/`--review FILE`.** The scan creates FILE and saves its findings there. FILE must not exist, and jevrev checks this before it sends any request. If the scan fails, jevrev leaves no FILE behind. To scan again, delete FILE or choose another name.
-2. **List the undecided findings with `pending`.** It prints each finding without a verdict as a line of JSON.
-3. **Give each finding a verdict with `confirm INDEX REASON` or `reject INDEX REASON`.** INDEX is the number in brackets in the scan's output. You can't change a verdict once you give it. A confirmed finding's reason becomes the text of its comment on the pull request, so write it for the pull request's author.
-4. **Publish with `show` or `submit-github`.** `show` prints the review as JSON, or with `--format md` as markdown of the confirmed findings grouped by rule. `submit-github` posts the confirmed findings as a review on the pull request and prints the review's URL. Both fail while any finding has no verdict.
-
-`-r` is a global flag, so it goes before the command. Every command other than a scan requires it. A command locks FILE while it runs, and a second command on the same FILE fails at once instead of waiting.
-
-The review file records the source and the commit ids the scan resolved. `submit-github` comments on the scanned commit even if someone has pushed to the pull request since. `--metadata KEY=VALUE` on the scan stores an extra key in the file, and `show` prints it. Repeat the flag for more keys.
-
-`submit-github` works only on a review that `scan-github --pr` created. It requests changes on someone else's pull request. On your own, it only comments, because GitHub refuses a request for changes from a pull request's author. Findings on changed lines become inline comments. Findings in files the pull request didn't change go in the review's body. jevrev posts nothing when no finding was confirmed.
-
-## Choose what to scan
-
-| To review | Run |
-|---|---|
-| A file, or a directory's files, on disk | `scan PATH` |
-| A git directory's files at a revision | `scan-git DIR --rev REV` |
-| The changes from REV to the files on disk, as `git diff REV` shows them | `scan-git DIR --diff REV` |
-| The changes from A to B | `scan-git DIR --diff A..B` |
-| The changes from merge-base(A, B) to B, as a pull request from B into A shows them | `scan-git DIR --diff A...B` |
-| A GitHub repo at the head of its default branch | `scan-github ORG/NAME` |
-| A GitHub repo at a revision | `scan-github ORG/NAME --rev REV` |
-| A GitHub repo's changes from A, or from merge-base(A, B), to B | `scan-github ORG/NAME --diff A..B` or `A...B` |
-| A GitHub pull request's changes | `scan-github ORG/NAME --pr N` |
-
-A rule set's `when` selects the files it reviews. Each selected file is reviewed whole. A diff scan also reviews each changed hunk, and all of a changed file's hunks together. Each of the file's languages also yields its ranges, such as each function: every range, or in a diff scan only the ranges the diff touches. A file that a language cannot parse gets no ranges in it. Every rule set that selects a file is asked about all of its states; `when` only selects files.
-
-No scan writes to the code it reads. `scan-git` reads files from the git repository without checking anything out, and `scan-github` reads them through the GitHub API without cloning.
-
-## Reference
-
-### Scan flags
-
-| Flag | Environment variable | Purpose |
+| Variable | Description | Default |
 |---|---|---|
-| `--rules DIR` | `JEVREV_RULES` | Directory of rule sets. Repeat for more. Any `--rules` replaces `JEVREV_RULES`. |
-| `-i`/`--include PATTERN` | | Scan only files PATTERN matches, in gitignore syntax. Repeat for more. |
-| `-e`/`--exclude PATTERN` | | Leave out files PATTERN matches. Repeat for more. Wins over `--include`. |
-| `--no-ignore` | | Also scan files that `.gitignore`, `.ignore`, `.git/info/exclude` or `core.excludesFile` match. `scan` given a single file scans it regardless. |
-| `--metadata KEY=VALUE` | | Store KEY in the review file. A later KEY wins. Requires `--review`. |
-| `--exit-zero` | | Exit 0 even with findings. |
-| `--api-key` | `TYPESAFE_API_KEY` | TypeSafe API key. Required. |
-| `--base-url` | `TYPESAFE_BASE_URL` | TypeSafe API URL. |
-| `--model` | `TYPESAFE_DEFAULT_MODEL` | Jev model to ask. |
-| `--timeout` | `TYPESAFE_TIMEOUT` | Seconds each connection and read may take, 90 by default. `inf` means no limit. |
-| `-c`/`--concurrency N` | | Most jev requests in flight at once, 8 by default. |
+| `TYPESAFE_API_KEY` | API key for authenticating with Jev. **Required.** | — |
+| `TYPESAFE_BASE_URL` | API root. | `https://api.typesafe.ai` |
+| `TYPESAFE_DEFAULT_MODEL` | Jev model. | `jev-latest` |
+| `TYPESAFE_TIMEOUT` | Seconds per request to Jev. | `90` |
+| `JEV_LINT_RULES` | Directories of jev rule sets, separated by `:` as in `PATH`; replaces the packaged rules. | `src/jev_lint/rules/` |
+| `JEV_LINT_CONCURRENCY` | Most jev requests a scan has in flight at once. | `1` |
+| `JEV_LINT_CACHE` | Database file of the jev response cache; `--no-cache` turns it off. | `$XDG_CACHE_HOME/jev-lint/cache.sqlite`, else `~/.cache/jev-lint/cache.sqlite` |
+| `JEV_LINT_ENV_FILE` | Path to a dotenv file to load settings from; a variable the environment sets wins over the file. | — |
 
-### Every command
+Export settings in your shell profile (e.g. `~/.zshrc`):
 
-| Flag | Environment variable | Purpose |
-|---|---|---|
-| `--env-file PATH` | `JEVREV_ENV_FILE` | Dotenv file of any of the variables jevrev reads. |
-| `--log-level LEVEL` | | Least severe level logged to stderr: `error`, `warn` (default), `info`, `debug` or `trace`. |
+```bash
+export TYPESAFE_API_KEY=<your-app-token>
+export TYPESAFE_BASE_URL=https://api.typesafe.ai
+```
 
-Both go before or after the command. A flag wins over the environment, and a variable the environment sets wins over the env file. A missing, unreadable or malformed env file is an error.
+Or place them in a file and set `JEV_LINT_ENV_FILE=/path/to/env`:
 
-Files that are not UTF-8 text are skipped; `--log-level debug` names them.
+```
+TYPESAFE_API_KEY=<your-app-token>
+TYPESAFE_BASE_URL=https://api.typesafe.ai
+```
 
-### GitHub
+## `jev-lint`
 
-`scan-github` reaches GitHub on the host `--github-host` or `GITHUB_HOST` names, or `github.com` when neither is set. `scan-github` and `submit-github` use the token in `--github-token` or `GITHUB_TOKEN`. A review file records its host, and `submit-github` posts there.
+```sh
+jev-lint check DIR --diff RANGE [--angles ANGLE,...] [-o FILE]
+jev-lint surface DIR [--diff RANGE] --language LANGUAGE
+jev-lint docs [TOPIC]
+```
+
+`jev-lint docs` lists the reference topics, such as `states`, `rule-sets` and `languages`, and `jev-lint docs TOPIC` prints one.
+
+`check` prints each finding of the change `--diff` gives, as git diff takes it (`A..B` or `A...B`), as a line of JSON, and its summary to stderr. `--angles` runs only the angles it lists, separated by commas, such as `--angles surface`; without it, every angle runs. Run `jev-lint check --help` for every option, the fields of each line, and the exit statuses.
+
+`surface` prints only the change's surface in `--language`, the API objects it adds or modifies, one per line, without asking jev. Without `--diff`, it prints every API object of DIR's working tree, uncommitted changes included.
+
+## jev
+
+`jev-lint check DIR --diff A..B` judges the change of DIR from A to B from two angles. Its content angle judges it per hunk, per changed file's hunks, per whole file, and per item of a known language, reading each file at B. Its surface angle judges, once per language, the API objects the change adds or modifies, private ones included, one to a line. For Python, the objects are every definition under `src/` that griffe reads, each as its kind keyword (`def`, `class`, `attr`, `mod` or `type`), padded so the paths align, and its dotted path at B. Each module or class is followed by its members, grouped by kind (`mod`, `type`, `attr`, `class`, `def`) and in source order within a kind. Other languages have no surface yet.
+
+The rule sets are every `*.yaml`, at any depth, under `src/jev_lint/rules/`, which ships in the `jev-lint` package, or under the directories `JEV_LINT_RULES` lists instead, separated by `:` as in `PATH`; `jev-lint` reads `JEV_LINT_RULES` from the environment or the env file `JEV_LINT_ENV_FILE` names. A set says what it covers under `description:`, holds its rules under `rules:`, and picks its files under `when:`:
+
+```yaml
+description: Python service standards.
+error_threshold: 0.75   # an answer at or above this is a finding
+when:
+  - angle: [content]             # content, surface, or both; default [content]
+    language: [python]           # the file's detected language: rust, python, sh, just or markdown
+    matches: ["/src/"]           # gitignore(5) patterns, matched against the path from the top of the repo
+    exists: ["/pyproject.toml"]  # gitignore(5) patterns that must each match a path of the repo
+rules:
+  - flags: ...         # the code the rule flags
+    good: [...]        # code that follows the rule
+    bad: [...]         # code that breaks it
+```
+
+An entry of `when` matches a file when every key it gives does, and the set reviews a file when any entry matches it. A set without `when` reviews nothing. An entry with `angle: [surface]` matches a language's surface when it names the language or no language, and its `matches` match one of the language's changed files or it gives none. A finding on a surface has no file or lines. A file's sets apply in path order, and a rule two sets both ask, word for word, is reported once, from the first. Each finding names its rule by set and position, such as `text.yaml#1`.

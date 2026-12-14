@@ -1,0 +1,137 @@
+description: >-
+  Python upstream client standards: how code that calls external services through client classes
+  propagates their errors, parses their responses, authenticates and scopes its calls, and keeps
+  each client the only reader of its upstream. Applies to Python under src/, not its tests.
+  Not calibrated.
+when:
+  - angle: [content]
+    matches: ["/src/"]
+    language: [python]
+error_threshold: 0.75
+rules:
+  - flags: Added code turns an upstream 401, or a 403 for a missing scope, into an ordinary application error or generic client error, instead of raising the unauthorized or insufficient-scope exception that makes the server answer 401 or 403.
+    good:
+      - >-
+        if e.code == 401: raise exceptions.UnauthorizedError() from e, or a client-specific subclass of it,
+        and a missing-scope 403 raised as an insufficient-scope exception naming the scopes. 404, 409 and 422
+        mapped to user-facing error messages.
+    bad:
+      - >-
+        A client or handler maps status 401 or a missing-scope 403 to errors.RequestError('... please
+        re-authenticate'), an entry in a _STATUS_MESSAGES dict, a generic InventoryError(status_code=401) or
+        an error result body; or a new upstream client's status handling has no 401 branch, so a 401
+        becomes its generic error.
+  - flags: Added client code wraps one request in its own try/except HTTPError to map the error body to typed exceptions, where the client already sends every HTTPError through one shared mapping method.
+    good:
+      - >-
+        The new error.type cases are added inside the shared _raise_for_http_error, for example
+        match error.type: case 'ScheduleTimeExpired': raise exceptions.ScheduleTimeExpired() from e.
+        A per-call except for an already typed exception, such as except exceptions.NotFound: raise
+        OrderNotFound. A new client that adds its first shared mapping.
+    bad:
+      - >-
+        In a client method such as schedule_delivery or cancel_delivery in clients/orders/client.py:
+        try: await self._client.request(...) with except httpclient.HTTPError as e:
+        _raise_for_scheduling_error(e); or a module-level _SCHEDULING_ERRORS dict from error.type to
+        exception class with a helper that raises from it, while the context shows request() or
+        _raise_for_http_error() mapping HTTP errors.
+  - flags: An added upstream client method returns raw bytes, a dict or a dict of models, instead of one pydantic model of the response.
+    good:
+      - >-
+        A named pydantic model, such as models.BatchGetItemsResponse.model_validate_json(response.body), or
+        -> list[models.DailySalesEntry] when the upstream returns an array. Existing shared transport
+        helpers. Scalar returns such as -> str or -> int.
+    bad:
+      - >-
+        A method under clients/ declared or returning -> bytes with response.body for the caller to parse,
+        -> dict, -> dict[str, Any], or -> dict[str, models.SalesEntry] built by a comprehension over the
+        decoded JSON and keyed by date or id. Also a generic response_model: type[T] parameter added to a
+        private fetch helper when the module already has the concrete model, such as
+        BatchGetItemsResponse.
+  - flags: Added code puts a field on a model under clients/ that the external service does not send, which code outside the client fills in.
+    good:
+      - >-
+        A field that mirrors a real upstream response field. A presentation field on a model outside
+        clients/, including a subclass of a client model such as
+        class OrderWithEditUrl(order_models.Order): edit_url: str.
+    bad:
+      - >-
+        A file under clients/, such as clients/orders/models.py, gains an attribute outside the service's
+        contract, such as html_url, edit_url, display_state or a name resolved from another service, often
+        with a comment such as "not part of the service's payload" or "populated by the handler".
+        Example: html_url: str | None = None on orders.models.Order.
+  - flags: Added handler code passes an access token or account identity into an upstream client call, instead of calling a client already authenticated for the request.
+    good:
+      - >-
+        Calls on context clients without credentials, such as await context.orders_api.get_orders(params=...).
+        context.account_id read for a purpose that is not a credential. Code under clients/ or the session
+        module that attaches the stored token to the Authorization header, and the pre-auth identity lookup
+        that establishes the session.
+    bad:
+      - >-
+        In a handler or its helpers, code reads session.access_token or passes access_token, account_id or
+        account_uuid to a client method:
+        await client.get_orders(session.access_token, session.account_id, params), or a helper
+        def _fetch_stats(token: str, account_uuid: str, ...). Also a new authenticated-client method that
+        still takes a token or account id argument.
+  - flags: An added module defines its own literal for an identifier another module owns, such as a resource URI or key, instead of importing it.
+    good:
+      - >-
+        The definition in the owning module, such as resources/templates.py next to ORDERS_TEMPLATE_URI. An
+        import of the constant and its use where the identifier is needed.
+    bad:
+      - >-
+        A handler module adds ORDER_STATS_TEMPLATE_URI = 'templates://order-stats.html' or a similar literal
+        naming a resource that another module registers.
+  - flags: An added feature module imports a helper from a sibling feature module, where shared logic belongs in a module that is not a feature, such as a models or common module.
+    good:
+      - >-
+        Imports from models, clients, resources or other shared modules. A package __init__.py importing its
+        feature modules so they register.
+    bad:
+      - >-
+        A file under handlers/ adds from app.handlers.<other> import <helper>, or
+        import app.handlers.<other> to call a serializer, describer or resolver from it, such as
+        serialize_steps or _resolve_item_names.
+  - flags: |-
+      Each client under clients/ owns its upstream, the external service or store it calls (an HTTP API, Redis, Kafka, a rate limiter library). Code in this repo, including handlers, their results and the dispatch around them, is never an upstream. The client alone reads the upstream's responses and does everything that depends on how the upstream reported a result: parsing, classifying errors, logging the details and counting the outcomes. It hands its caller the outcome in the caller's terms, a domain value or a typed error that says what happened and what the caller can do about it, such as how long to wait.
+      The added lines move part of a client's job out of the client: a handler logs, counts or branches on how an upstream reported a result, or a client hands its caller the upstream's own account of a result for the caller to act on.
+    good:
+      - >-
+        A client counting or logging its own upstream, such as
+        self._increment_counter('upstream.orders.rate_limited.429') next to the code that reads the
+        response. A handler counting or logging its own work, which is not an upstream:
+        handler.<name>.error or handler.<name>.success counters, request events, rpc metrics, a request
+        rejected before any client call. A caller turning a typed client error into its own response, such
+        as a 429 with Retry-After from the error's wait time, or fixed text chosen by the error's class such
+        as RATE_LIMIT_TEXT for a RateLimitError. A client field in the caller's terms, such as a wait time,
+        an id or a typed result.
+    bad:
+      - >-
+        In a handler: a counter, metric name, log line or branch built from a field of a client's
+        exception or return value that records the upstream's own account, such as which of the upstream's
+        limits, rules, windows or quotas applied, or its raw status code, error type or response body. In
+        clients/: an exception or return value that gains such a field, with the raise or return copying it
+        from the upstream response, for example raise SomeError(response.retry_after, response.matched_rules)
+        where matched_rules names the upstream's rules.
+  - flags: Added handler code reads or changes an upstream record by a caller-supplied id, from a service whose URL is not scoped to the account, without checking the record belongs to the authenticated account.
+    good:
+      - >-
+        API calls whose path includes the account id, such as accounts/{id}/orders/..., which the upstream
+        scopes. Records checked against the account by a model invariant on every construction path. Ids
+        taken from a listing already scoped to the account.
+    bad:
+      - >-
+        context.documents.get_page(input.page_id) or update_page(input.page_id, ...) used without comparing
+        the record's account to context.account_id; or an upstream model for such a record that has no
+        account field.
+  - flags: Added code publishes an analytics event for a request naming something the server does not know, such as an unknown command, method or resource, so caller-invented names get stored.
+    good:
+      - >-
+        Events for registered commands, including failed calls. A statsd counter with a fixed name such as
+        command._unknown.error. Logging the name without publishing an event.
+    bad:
+      - >-
+        In a branch taken because a lookup by a caller-supplied name failed, such as except KeyError: after
+        registry.get(name) or a method-not-found branch, code calls self._publish_event(...) or a Kafka
+        publisher, or puts the raw or truncated name in an event field.

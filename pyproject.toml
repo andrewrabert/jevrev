@@ -1,38 +1,143 @@
 [project]
-name = "jevrev"
-version = "0.1.0"
-description = "Run jev over a directory or a GitHub pull request, judge its findings, and print the review or post it on the pull request"
+name = "jev-lint"
+description = "Run jev over the change between two commits of a git directory"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.14"
+authors = [{ name = "Andrew Rabert", email = "ar@nullsum.net" }]
+classifiers = [
+  "Natural Language :: English",
+  "Private :: Do Not Upload",
+  "Programming Language :: Python :: 3.14",
+]
 dependencies = [
-  "httpx2>=2.16",
-  "minijinja>=3.1,<4",
+  "annotated-types>=0.8,<0.9",
+  "griffe>=2.4,<3",
+  "httpx2>=2.16,<3",
   "pathspec>=1.1,<2",
   "pydantic>=2.14,<3",
   "pydantic-settings>=2.16,<3",
-  "pygit2>=1.21",
+  "pygit2>=1.21,<2",
   "python-dotenv>=1.2,<2",
   "pyyaml>=6,<7",
-  "rich>=14,<15",
   "tree-sitter>=0.26,<0.27",
   "tree-sitter-bash>=0.25,<0.26",
   "tree-sitter-python>=0.25,<0.26",
   "tree-sitter-rust>=0.24,<0.25",
-  "typesafe-sdk>=0.7,<0.8",
-  "yarl>=1.25,<2",
+  "typesafe-sdk>=0.7.5,<0.8",
 ]
+dynamic = ["version"]
 
 [project.scripts]
-jevrev = "jevrev.cli:cli"
+jev-lint = "jev_lint.cli:cli"
+
+[dependency-groups]
+dev = [
+  "build~=1.2.2.post1",
+  "coverage~=7.14.0",
+  "pyrefly>=1.4.1,<1.5",
+  "pytest>=9,<10",
+  "ruff~=0.17.4",
+  "types-pyyaml>=6,<7",
+]
 
 [build-system]
-requires = ["uv_build>=0.13,<0.14"]
-build-backend = "uv_build"
+requires = ["hatchling", "hatch-vcs"]
+build-backend = "hatchling.build"
+
+[tool.coverage.paths]
+source = [
+  "src/jev_lint",
+]
+
+[tool.coverage.run]
+branch = true
+source = ["src"]
+relative_files = true
+command_line = "-m pytest"
+
+[tool.coverage.report]
+exclude_also = [
+  "typing.TYPE_CHECKING",
+  'if __name__ == "__main__":',
+  "if __name__ == '__main__':",
+]
+fail_under = 95
+show_missing = true
+
+[tool.coverage.html]
+directory = "build/coverage"
+
+[tool.coverage.xml]
+output = "build/reports/coverage.xml"
+
+[tool.hatch.build.targets.wheel]
+src-layout = true
+
+[tool.hatch.version]
+source = "vcs"
+
+[tool.pyrefly]
+errors = { missing-override-decorator = false }
+infer-return-types = "never"
+min-severity = "warn"
+preset = "strict"
+project-includes = ["src"]
+python-version = "3.14"
+search-path = ["src"]
+use-ignore-files = true
+
+[tool.pytest.ini_options]
+addopts = ["--verbose"]
+testpaths = ["tests"]
 
 [tool.ruff]
 line-length = 79
+target-version = "py314"
+
+[tool.ruff.format]
+docstring-code-format = true
+docstring-code-line-length = 40
+quote-style = "single"
+skip-magic-trailing-comma = true
 
 [tool.ruff.lint]
-select = ["E4", "E7", "E9", "F", "I"]
+select = [
+  # REQUIRED
+  "BLE",  # flake8-blind-except
+  "C4",  # flake8-comprehensions
+  "E",
+  "W",  # pycodestyle
+  "F",  # pyflakes
+  "G",  # flake8-logging-format
+  "I",  # isort
+  "N",  # pep8-naming
+  "Q",  # flake8-quotes
+  "S",  # flake8-bandit
+  # RECOMMENDED
+  "ASYNC",  # flake8-async
+  "B",  # flake8-bugbear
+  "DTZ",  # flake8-datetimez
+  "FURB",  # refurb
+  "RUF",  # ruff-specific
+  "T20",  # flake8-print
+  "UP",  # pyupgrade
+]
+ignore = [
+  "N818",  # exception class names are not required to end in Error
+  "RSE",  # contradicts Python Style Guide
+  "UP040",  # allow non-pep695-type-alias
+]
 
-[tool.uv.build-backend]
-module-name = "jevrev"
+[tool.ruff.lint.flake8-quotes]
+inline-quotes = "single"
+
+[tool.ruff.lint.isort]
+split-on-trailing-comma = false
+
+[tool.ruff.lint.per-file-ignores]
+# CLI module uses print for user output
+"src/jev_lint/cli.py" = ["T201"]
+# Tests use assert statements and hardcoded test tokens
+"tests/*.py" = ["S101", "S106"]
