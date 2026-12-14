@@ -2,6 +2,7 @@
 name = "jevrev-git"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 description = "Git repositories, revisions, and diffs, read from in-memory packs of their commits"
 publish = false
 

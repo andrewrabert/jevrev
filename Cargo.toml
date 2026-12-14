@@ -6,6 +6,7 @@ default-members = ["crates/jevrev"]
 [workspace.package]
 version = "0.1.0-dev"
 edition = "2024"
+license = "MIT"
 
 [workspace.lints.clippy]
 pedantic = { level = "warn", priority = -1 }

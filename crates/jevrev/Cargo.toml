@@ -2,6 +2,7 @@
 name = "jevrev"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 description = "Run jev over a directory or a GitHub pull request, judge its findings, and print the review or post it on the pull request"
 publish = false
 
